@@ -4,8 +4,8 @@ main.py — Chạy mô phỏng robot phục vụ nhà hàng.
 Đáp ứng yêu cầu đồ án:
   1. Nhà hàng có các bàn cố định (có ghế xung quanh), đánh số B1-B12, P1-P3, VIP 1-2.
   2. Người di chuyển liên tục (khách ra/vào, nhân viên đi tuần) là chướng ngại vật động.
-  3. Nhiều robot, thêm/bớt khi đang chạy (1..8).
-  4. Điểm tập kết robot: khu tập kết cạnh nhà bếp (ô K1..K8).
+  3. Nhiều robot, thêm/bớt khi đang chạy (1..5).
+  4. Điểm tập kết robot: khu tập kết cạnh nhà bếp (trạm sạc S1..S5).
   5. Chế độ lái tay: chọn robot + Tab, lái bằng WASD / mũi tên.
   6. Chế độ tự động: Bếp -> Bàn -> quay về Bếp.
   7. Quy hoạch đường đi A* hoặc Dijkstra kết hợp DWA.
@@ -28,23 +28,33 @@ from fleet import FleetManager
 from orders import OrderBook, OrderStore
 from ui_pygame import RestaurantUI
 
-ROBOT_KEYS = {getattr(pygame, f"K_{i}"): i - 1 for i in range(1, 9)}
-ROBOT_KEYS.update({getattr(pygame, f"K_KP{i}"): i - 1 for i in range(1, 9)})
+ROBOT_KEYS = {getattr(pygame, f"K_{i}"): i - 1 for i in range(1, cfg.FLEET_MAX_ROBOTS + 1)}
+ROBOT_KEYS.update({getattr(pygame, f"K_KP{i}"): i - 1 for i in range(1, cfg.FLEET_MAX_ROBOTS + 1)})
 
 
-def read_manual_keyboard() -> tuple:
+def read_manual_keyboard(kind: str) -> tuple:
+    """Trả về (tiến, sang trái, ω) theo hệ robot.
+    Omni:   W/S tiến-lùi, A/D đi ngang, Q/E hoặc ←/→ xoay.
+    Vi sai: W/S tiến-lùi, A/D hoặc ←/→ quay (không đi ngang được)."""
     keys = pygame.key.get_pressed()
     fwd = keys[pygame.K_w] or keys[pygame.K_UP]
     rev = keys[pygame.K_s] or keys[pygame.K_DOWN]
-    left = keys[pygame.K_a] or keys[pygame.K_LEFT]
-    right = keys[pygame.K_d] or keys[pygame.K_RIGHT]
+    a_key, d_key = keys[pygame.K_a], keys[pygame.K_d]
+    rot_l = keys[pygame.K_LEFT] or keys[pygame.K_q]
+    rot_r = keys[pygame.K_RIGHT] or keys[pygame.K_e]
     v = 0.0
     if fwd and not rev:
         v = cfg.MANUAL_V_SPEED
     elif rev and not fwd:
-        v = cfg.MANUAL_V_REVERSE
-    w = (cfg.MANUAL_W_SPEED if left else 0.0) - (cfg.MANUAL_W_SPEED if right else 0.0)
-    return v, w
+        v = cfg.MANUAL_V_REVERSE if kind == "DIFF" else -cfg.MANUAL_STRAFE_SPEED
+    if kind == "DIFF":
+        rot_l = rot_l or a_key
+        rot_r = rot_r or d_key
+        side = 0.0
+    else:
+        side = (cfg.MANUAL_STRAFE_SPEED if a_key else 0.0) - (cfg.MANUAL_STRAFE_SPEED if d_key else 0.0)
+    w = (cfg.MANUAL_W_SPEED if rot_l else 0.0) - (cfg.MANUAL_W_SPEED if rot_r else 0.0)
+    return v, side, w
 
 
 def run() -> None:
@@ -94,6 +104,10 @@ def run() -> None:
             _, msg = fleet.remove_robot()
             toast(msg + (f" — {note}" if note else ""))
 
+        def toggle_kind() -> None:
+            kind = fleet.toggle_robot_kind()
+            toast(f"Loại robot: {cfg.ROBOT_KIND_TEXT[kind]}")
+
         def send_home() -> None:
             dispatcher.release_robot(fleet.selected_agent, sim_time)
             toast(fleet.selected_agent.send_home(sim_time)[1])
@@ -111,8 +125,8 @@ def run() -> None:
             fleet.reset()
             toast("Đã đặt lại mô phỏng")
 
-        LAYER_KEYS = {pygame.K_l: "lidar", pygame.K_p: "path", pygame.K_e: "explored", pygame.K_d: "dwa", pygame.K_m: "occ"}
-        LAYER_NAMES = {"lidar": "Tia LiDAR", "path": "Đường đi", "explored": "Ô đã duyệt", "dwa": "Quỹ đạo DWA", "occ": "Bản đồ LiDAR"}
+        LAYER_KEYS = {pygame.K_l: "lidar", pygame.K_p: "path", pygame.K_e: "explored", pygame.K_d: "dwa", pygame.K_m: "occ", pygame.K_o: "loc"}
+        LAYER_NAMES = {"lidar": "Tia LiDAR", "path": "Đường đi", "explored": "Ô đã duyệt", "dwa": "Quỹ đạo DWA", "occ": "Bản đồ LiDAR", "loc": "Định vị MCL"}
 
         def toggle_layer(name: str) -> None:
             on = ui.toggle_layer(name)
@@ -153,7 +167,9 @@ def run() -> None:
                         toggle_customers()
                     elif k == pygame.K_b:
                         toast(fleet.selected_agent.trigger_test_low_battery(sim_time))
-                    elif k in LAYER_KEYS and not (manual_mode and k == pygame.K_d):
+                    elif k == pygame.K_t:
+                        toggle_kind()
+                    elif k in LAYER_KEYS and not (manual_mode and k in (pygame.K_d, pygame.K_e)):
                         toggle_layer(LAYER_KEYS[k])
                     elif k == pygame.K_h:
                         ui.show_help = not ui.show_help
@@ -170,7 +186,7 @@ def run() -> None:
                             toggle_layer(btn[len("layer_"):])
                         else:
                             {
-                                "algo": toggle_algo, "mode": toggle_mode, "home": send_home,
+                                "algo": toggle_algo, "kind": toggle_kind, "mode": toggle_mode, "home": send_home,
                                 "add_robot": add_robot, "rem_robot": remove_robot,
                                 "customers": toggle_customers,
                                 "pause": lambda: setattr(ui, "paused", not ui.paused),
@@ -197,7 +213,7 @@ def run() -> None:
                         toast(a.send_to_point(world, sim_time)[1])
 
             if not ui.paused:
-                manual_cmd = read_manual_keyboard() if fleet.selected_agent.mode == "MANUAL" else (0.0, 0.0)
+                manual_cmd = read_manual_keyboard(fleet.robot_kind) if fleet.selected_agent.mode == "MANUAL" else (0.0, 0.0, 0.0)
                 accumulator += frame_dt
                 while accumulator >= cfg.DT:
                     accumulator -= cfg.DT

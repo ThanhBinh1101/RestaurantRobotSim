@@ -118,6 +118,7 @@ class OrderDispatcher:
                 continue
             if agent.deliveries_completed > served_before and agent.target_table_label == call.table_label:
                 self.book.mark_done(call, now_s)
+                self.env.clear_table_call(call.table_label)
                 agent.active_call_id = None
                 msg = f"{agent.name} đã phục vụ bàn {call.table_label} (chờ {call.wait_s(now_s):.0f}s)"
                 continue

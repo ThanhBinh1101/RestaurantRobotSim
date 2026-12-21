@@ -3,7 +3,7 @@ config.py — Toàn bộ tham số của mô phỏng robot phục vụ nhà hàn
 
 Bố cục (17 bàn đánh số, 102 ghế):
   - Phòng VIP 1 (trên trái) & VIP 2 (dưới trái), mỗi phòng 1 bàn 20 ghế
-  - Nhà bếp (trên phải) + Quầy ra món + KHU TẬP KẾT ROBOT (8 ô đỗ/sạc ngay cạnh bếp)
+  - Nhà bếp (trên phải) + Quầy ra món + 5 TRẠM SẠC S1–S5 (robot chờ việc + sạc) + WC
   - Quầy bar (giữa trên), Khu ăn chính B1-B12, Sân vườn P1-P3, Cửa vào (dưới)
 
 Đơn vị SI (m, s, rad), hệ trục 2D thuận tay phải (X sang phải, Y lên trên).
@@ -27,9 +27,19 @@ MAP_HEIGHT: float = 20.0            # World height (m)
 WALL_THICKNESS: float = 0.28        # Heritage ochre plaster wall thickness (m)
 
 # ---------------------------------------------------------------------------
-# 2. Robot Kinematics & Geometry (2D Differential Drive — Course Standard)
+# 2. Loại robot và động học
 # ---------------------------------------------------------------------------
-# Chassis 0.52m x 0.44m -> circumradius = 0.3406m < ROBOT_RADIUS = 0.35m
+# "OMNI": omni 3 bánh (mặc định, tài liệu "Kinematics of Omni Robot") | "DIFF": vi sai 2 bánh
+ROBOT_KIND: str = "OMNI"
+ROBOT_KIND_TEXT: Dict[str, str] = {"OMNI": "Omni 3 bánh", "DIFF": "Vi sai 2 bánh"}
+
+# Omni: thân tam giác đều, 3 bánh omni ở trung điểm 3 cạnh, cách tâm d = O_R A_i.
+# Bán kính ngoại tiếp tam giác = 2d = 0.34 m < ROBOT_RADIUS = 0.35 m (vòng tròn va chạm).
+OMNI_WHEEL_DIST: float = 0.17       # d (m)
+OMNI_WHEEL_RADIUS: float = 0.05     # r (m): v_i = ω_i · r
+OMNI_WHEEL_MAX_SPEED: float = 1.25  # giới hạn vận tốc dài mỗi bánh (m/s)
+
+# Vi sai: thân 0.52 m x 0.44 m -> bán kính ngoại tiếp 0.3406 m < ROBOT_RADIUS = 0.35 m
 ROBOT_WHEELBASE: float = 0.44
 ROBOT_LENGTH: float = 0.52
 ROBOT_WIDTH: float = 0.44
@@ -40,10 +50,10 @@ ROBOT_TRAIL_MAX_LEN: int = 800
 ROBOT_TRAIL_MIN_STEP: float = 0.05
 FLEET_INITIAL_ROBOTS: int = 4       # Số robot khi khởi động
 FLEET_MIN_ROBOTS: int = 1
-FLEET_MAX_ROBOTS: int = 8           # = số ô đỗ trong khu tập kết cạnh bếp
+FLEET_MAX_ROBOTS: int = 5           # = số trạm sạc S1–S5 cạnh bếp
 
 ROBOT_MAX_SPEED: float = 1.25       # m/s
-ROBOT_MIN_SPEED: float = -0.25      # m/s
+ROBOT_MIN_SPEED: float = -0.25      # m/s (vi sai: lùi chậm)
 ROBOT_MAX_YAW_RATE: float = 2.20    # rad/s
 ROBOT_MAX_ACCEL: float = 2.00       # m/s^2
 ROBOT_MAX_DYAW_RATE: float = 5.50   # rad/s^2
@@ -76,6 +86,28 @@ OCC_LOG_ODDS_MIN: float = -4.0
 OCC_LOG_ODDS_MAX: float = 6.0
 
 # ---------------------------------------------------------------------------
+# 4b. Định vị: odometry có nhiễu + bộ lọc hạt MCL (localization.py)
+# ---------------------------------------------------------------------------
+LOCALIZATION_ENABLED: bool = True   # False -> robot dùng vị trí thật (để so sánh)
+# Encoder: (sai tỉ lệ quãng đường, sai tỉ lệ góc quay, lệch hướng rad/m do hai bánh lệch bán kính)
+ODOM_BIAS: Tuple[float, float, float] = (0.02, 0.01, 0.01)
+ODOM_NOISE: Tuple[float, float] = (0.02, 0.03)          # nhiễu ngẫu nhiên tỉ lệ theo Δs, Δθ
+LOC_NUM_PARTICLES: int = 150
+LOC_INIT_STD: Tuple[float, float] = (0.05, 0.03)        # độ tản ban đầu (m, rad)
+LOC_MOTION_ALPHA: Tuple[float, float, float, float] = (0.06, 0.02, 0.08, 0.04)
+LOC_BEAM_STRIDE: int = 3                # dùng 40/120 tia cho mô hình đo
+LOC_HIT_SIGMA: float = 0.08             # độ lệch chuẩn mô hình đo (m)
+LOC_Z_HIT: float = 0.85
+LOC_Z_RAND: float = 0.05                # tia chạm người / robot (không có trong bản đồ)
+LOC_LIKELIHOOD_TEMPER: float = 0.25     # làm "mềm" likelihood vì các tia không độc lập
+LOC_UPDATE_MIN_MOTION: float = 0.04     # cập nhật LiDAR sau mỗi 4 cm chuyển động ...
+LOC_UPDATE_MAX_TICKS: int = 10          # ... hoặc tối đa 10 chu kỳ
+LOC_RESAMPLE_JITTER: Tuple[float, float] = (0.004, 0.003)
+LOC_FIELD_RES: float = 0.05
+LOC_FIELD_MAX_DIST: float = 1.0
+LOC_TELEPORT_DIST: float = 0.5
+
+# ---------------------------------------------------------------------------
 # 5. Costmap & Global Planners (A* / Dijkstra — C-Space 8-Connected Grid)
 # ---------------------------------------------------------------------------
 GRID_RESOLUTION: float = 0.20       # 130 x 100 cells
@@ -90,7 +122,8 @@ COSTMAP_SOFT_WALL_PENALTY_2: float = 0.02   # +2% cost on 2nd cell buffer (0.70-
 DWA_OBS_DEDUP_DIST: float = 1.25            # Keep LiDAR hits exact within 1.25m; deduplicate far hits at 0.12m
 DWA_OBS_DEDUP_RES: float = 0.12
 DWA_ROLLOUT_CHECK_STRIDE: int = 2           # Check clearance every 2nd rollout step (0.10s) + final step
-DWA_WEIGHT_OMEGA_SMOOTH: float = 0.04       # Gentle angular-rate damping for smoother aisle tracking
+DWA_WEIGHT_OMEGA_SMOOTH: float = 0.04       # vi sai: phạt đổi ω đột ngột
+DWA_WEIGHT_SMOOTH: float = 0.04             # omni: phạt đổi vận tốc đột ngột
 
 # LiDAR-only dynamic cluster velocity estimation (zero ground-truth access)
 LIDAR_CLUSTER_LINK_DIST: float = 0.36       # Tighter linkage so adjacent people don't fuse into 1 mega-blob
@@ -122,8 +155,10 @@ GOAL_SLOWDOWN_MIN_V: float = 0.30
 
 DWA_PREDICT_TIME: float = 1.50
 DWA_SIM_DT: float = 0.05            # Exact match to physics DT
-DWA_V_SAMPLES: int = 7
-DWA_W_SAMPLES: int = 15
+DWA_V_SAMPLES: int = 7             # vi sai: số mẫu v
+DWA_W_SAMPLES: int = 15            # vi sai: số mẫu ω
+DWA_VEL_SAMPLES: int = 11          # omni: lưới 11 x 11 mẫu (v_x, v_y) trong cửa sổ động
+DWA_HEADING_GAIN: float = 2.5      # omni: ω = K·(hướng mong muốn - hướng mũi robot)
 DWA_SAFETY_MARGIN: float = 0.12
 DWA_SOFT_MARGIN: float = 0.04
 DWA_CLEARANCE_CAP: float = 0.85
@@ -144,6 +179,7 @@ DWA_REAR_SECTOR_DEG: float = 130.0
 DWA_REAR_SAFE_CLEAR: float = 0.25
 DWA_RECOVERY_REVERSE_V: float = -0.20
 DWA_RECOVERY_TURN_W: float = 1.40
+DWA_RECOVERY_SPEED: float = 0.30          # omni: tốc độ né khi không còn quỹ đạo an toàn
 
 REPLAN_STUCK_TIME: float = 2.00
 REPLAN_MIN_PROGRESS: float = 0.15
@@ -184,6 +220,8 @@ HUMAN_ROUTER_WALL_PENALTY_2: float = 0.10
 PEOPLE_STAFF_COUNT: int = 3                 # Nhân viên đi tuần liên tục
 PEOPLE_MAX_CUSTOMERS: int = 12              # Số khách tối đa cùng lúc trong quán
 CUSTOMER_SPAWN_INTERVAL_S: Tuple[float, float] = (7.0, 12.0)
+QUEUE_MAX_LEN: int = 10                      # Số khách tối đa đứng xếp hàng trước cổng bảo vệ
+QUEUE_INITIAL: int = 4                       # Số khách đã xếp hàng sẵn lúc mở cửa
 CUSTOMER_STAY_S: Tuple[float, float] = (30.0, 60.0)       # Thời gian ngồi tại bàn
 CUSTOMER_CALL_DELAY_S: Tuple[float, float] = (1.5, 5.0)   # Ngồi xuống bao lâu thì bấm nút gọi robot
 CUSTOMER_CALL_PROB: float = 0.6                           # Xác suất một khách bấm gọi robot
@@ -246,7 +284,8 @@ ZONE_VIP_1: Tuple[float, float, float, float] = (0.28, 15.20, 10.12, 4.52)
 ZONE_VIP_2: Tuple[float, float, float, float] = (0.28, 0.28, 10.12, 4.52)
 ZONE_KITCHEN: Tuple[float, float, float, float] = (10.68, 15.48, 15.04, 4.24)
 ZONE_BAR: Tuple[float, float, float, float] = (10.50, 12.00, 5.90, 3.20)
-ZONE_ROBOT_BAY: Tuple[float, float, float, float] = (19.20, 10.80, 6.52, 4.40)
+ZONE_ROBOT_BAY: Tuple[float, float, float, float] = (19.00, 10.80, 4.10, 4.40)   # 5 trạm sạc S1–S5
+ZONE_WC: Tuple[float, float, float, float] = (23.38, 10.80, 2.34, 4.40)
 ZONE_ENTRANCE: Tuple[float, float, float, float] = (10.68, 0.28, 10.42, 3.96)
 ZONE_PATIO: Tuple[float, float, float, float] = (21.38, 0.28, 4.34, 10.24)
 
@@ -279,16 +318,17 @@ ENTRANCE_DOOR_RECT: Tuple[float, float, float, float] = (11.40, 0.0, 2.50, WALL_
 ENTRANCE_POS: Tuple[float, float] = (13.20, 1.10)      # Khách xuất hiện tại đây
 EXIT_POS: Tuple[float, float] = (14.65, 1.05)          # Khách rời quán tại đây
 
-# KHU TẬP KẾT ROBOT cạnh nhà bếp: 8 ô đỗ (vừa là chỗ chờ, vừa là chỗ sạc)
+# KHU TẬP KẾT ROBOT cạnh nhà bếp: 5 trạm sạc S1–S5 (vừa là chỗ chờ việc, vừa là chỗ sạc)
 ROBOT_BAYS: Tuple[Tuple[float, float], ...] = (
-    (20.10, 14.35), (21.60, 14.35), (23.10, 14.35), (24.60, 14.35),   # Hàng trên (sát tường bếp)
-    (20.10, 11.65), (21.60, 11.65), (23.10, 11.65), (24.60, 11.65),   # Hàng dưới
+    (19.85, 14.35), (21.05, 14.35), (22.25, 14.35),   # Hàng trên (sát tường bếp)
+    (20.15, 11.65), (21.95, 11.65),                   # Hàng dưới
 )
 ROBOT_BAY_HEADINGS: Tuple[float, ...] = (
-    -math.pi / 2.0, -math.pi / 2.0, -math.pi / 2.0, -math.pi / 2.0,
-    math.pi / 2.0, math.pi / 2.0, math.pi / 2.0, math.pi / 2.0,
+    -math.pi / 2.0, -math.pi / 2.0, -math.pi / 2.0,
+    math.pi / 2.0, math.pi / 2.0,
 )
 FLEET_START_POSES: Tuple[Tuple[float, float, float], ...] = tuple(
+    # th = hướng MŨI robot. Vi sai: θ = th. Omni: θ (góc của x_R) = th - 90° (đổi trong robot_agent)
     (bx, by, th) for (bx, by), th in zip(ROBOT_BAYS, ROBOT_BAY_HEADINGS)
 )
 DEFAULT_ROBOT_POSE: Tuple[float, float, float] = FLEET_START_POSES[0]
@@ -299,7 +339,7 @@ KITCHEN_WAIT_SLOTS: Tuple[Tuple[float, float], ...] = (
     (17.75, 14.15),   # Điểm nhận món chính
     (16.55, 14.05),
     (17.75, 12.65),
-    (18.65, 12.40),
+    (18.85, 11.75),
     (16.55, 11.75),
 )
 KITCHEN_APRON_MAX_ACTIVE: int = 2
@@ -340,6 +380,7 @@ FLEET_MAP_UPDATE_STRIDE: int = 2           # Cập nhật bản đồ LiDAR chun
 TEST_LOW_BATTERY_PCT: float = 18.0         # Phím [B]: hạ pin xuống 18% để thử về sạc
 MANUAL_V_SPEED: float = 1.05
 MANUAL_V_REVERSE: float = -0.25
+MANUAL_STRAFE_SPEED: float = 0.70     # omni: tốc độ đi ngang / lùi khi lái tay
 MANUAL_W_SPEED: float = 1.80
 
 ROBOT_FLEET_COLORS: Tuple[Tuple[int, int, int], ...] = (
@@ -503,7 +544,7 @@ def build_static_walls() -> List[RectSpec]:
         RectSpec(0.0, MAP_HEIGHT - t, MAP_WIDTH, t, "wall"),
         RectSpec(0.0, 0.0, t, MAP_HEIGHT, "wall"),
         RectSpec(MAP_WIDTH - t, 10.60, t, MAP_HEIGHT - 10.60, "wall"),
-        RectSpec(MAP_WIDTH - t, 0.0, t, 10.60, "wall"),
+        RectSpec(MAP_WIDTH - t, 0.0, t, 10.60, "planter_wall"),
 
         # Phòng VIP 1 (cửa rộng 3.80 m, x = 3.50..7.30)
         RectSpec(10.40, 15.20, t, 4.52, "wall"),
@@ -518,9 +559,11 @@ def build_static_walls() -> List[RectSpec]:
         # Quầy bar
         RectSpec(10.80, 12.75, 5.20, 0.55, "bar"),
         RectSpec(10.80, 12.75, 0.55, 1.95, "bar"),
-        RectSpec(11.80, 14.45, 3.90, 0.58, "bar"),
+        RectSpec(11.80, 14.45, 3.90, 0.58, "bar_back"),
 
-        # Tường phía nam khu tập kết robot
+        # Trạm sạc S1–S5 và khu WC
+        RectSpec(23.10, 10.80, t, 4.40, "wall"),
+        RectSpec(23.10, 13.00, 2.62, t, "wall"),
         RectSpec(19.20, 10.52, 6.52, t, "wall"),
 
         # Vách sân vườn (cửa vòm 2.30 m, y = 6.35..8.65)
@@ -535,12 +578,12 @@ def build_static_walls() -> List[RectSpec]:
         # Sảnh đón tiếp
         RectSpec(15.60, 0.28, t, 1.75, "wall"),
         RectSpec(15.60, 4.24, 5.50, t, "wall"),
-        RectSpec(17.20, 2.85, 2.00, 0.72, "counter"),
+        RectSpec(17.20, 2.85, 2.00, 0.72, "reception_desk"),
 
         # Vách ngăn & bồn cây
-        RectSpec(0.28, 11.35, 3.00, 0.22, "divider"),
-        RectSpec(0.28, 8.05, 3.00, 0.34, "divider"),
-        RectSpec(8.45, 8.50, 0.34, 2.50, "divider"),
+        RectSpec(0.28, 11.35, 3.00, 0.22, "lattice_screen"),
+        RectSpec(0.28, 8.05, 3.00, 0.34, "planter_box"),
+        RectSpec(8.45, 8.50, 0.34, 2.50, "planter_box"),
     ]
 
 

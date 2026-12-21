@@ -18,6 +18,8 @@ import config as cfg
 from costmap import GlobalCostmap, LidarOccupancyGrid
 from environment import RestaurantEnvironment
 from kinematics import normalize_angle
+from lidar import LidarScan
+from localization import LikelihoodField, MCLLocalizer
 from robot_agent import RobotAgent
 
 
@@ -30,11 +32,13 @@ class FleetManager:
         global_costmap: GlobalCostmap,
         num_robots: int = cfg.FLEET_INITIAL_ROBOTS,
         algorithm: str = "A*",
+        robot_kind: str = cfg.ROBOT_KIND,
     ) -> None:
         self.env = env
         self.global_costmap = global_costmap
         self.occ_grid = LidarOccupancyGrid()
         self.algorithm = "A*" if algorithm.upper() == "A*" else "Dijkstra"
+        self.robot_kind = "DIFF" if robot_kind == "DIFF" else "OMNI"
 
         self.agents: List[RobotAgent] = []
         count = max(cfg.FLEET_MIN_ROBOTS, min(int(num_robots), cfg.FLEET_MAX_ROBOTS))
@@ -51,13 +55,34 @@ class FleetManager:
         self.refresh_all_lidars(force_map_update=True)
 
     def _make_agent(self, bay_idx: int) -> RobotAgent:
-        return RobotAgent(
+        agent = RobotAgent(
             robot_id=bay_idx + 1,
             bay_idx=bay_idx,
             color_rgb=cfg.ROBOT_FLEET_COLORS[bay_idx % len(cfg.ROBOT_FLEET_COLORS)],
             global_costmap=self.global_costmap,
             algorithm=self.algorithm,
             lidar_seed=cfg.DEFAULT_LIDAR_SEED + bay_idx * 17,
+            robot_kind=self.robot_kind,
+        )
+        if cfg.LOCALIZATION_ENABLED:
+            agent.localizer = MCLLocalizer(
+                LikelihoodField.for_aabbs(self.env.static_aabbs),
+                agent.lidar._rel_angles,
+                agent.robot.pose,
+                seed=cfg.DEFAULT_LIDAR_SEED + 1000 + bay_idx * 31,
+            )
+        return agent
+
+    @staticmethod
+    def _scan_in_estimated_frame(scan: LidarScan, pose: Tuple[float, float, float], rel_angles: np.ndarray) -> LidarScan:
+        """LiDAR chỉ đo khoảng cách trong hệ robot; đổi sang hệ bản đồ bằng tư thế ƯỚC LƯỢNG."""
+        x, y, th = pose
+        ang = (th + rel_angles + math.pi) % (2.0 * math.pi) - math.pi
+        ends = np.column_stack((x + scan.ranges * np.cos(ang), y + scan.ranges * np.sin(ang)))
+        return LidarScan(
+            origin=(float(x), float(y)), theta=float(th), angles_world=ang, ranges=scan.ranges,
+            hit_mask=scan.hit_mask, hit_points_world=ends[scan.hit_mask], ray_endpoints=ends,
+            min_range=scan.min_range,
         )
 
     # ------------------------------------------------------------------
@@ -132,7 +157,7 @@ class FleetManager:
     def toggle_algorithm(self, sim_time: float) -> str:
         self.algorithm = "Dijkstra" if self.algorithm == "A*" else "A*"
         for a in self.agents:
-            a.navigator.set_algorithm(self.algorithm, current_pose=a.robot.pose, sim_time=sim_time)
+            a.navigator.set_algorithm(self.algorithm, current_pose=a.est_pose, sim_time=sim_time)
             if a.navigator.current_plan and a.navigator.current_plan.success:
                 a.logger.start_mission(
                     a.navigator.algorithm,
@@ -141,6 +166,13 @@ class FleetManager:
                     a.navigator.current_plan.planning_time_ms,
                 )
         return self.algorithm
+
+    def toggle_robot_kind(self) -> str:
+        """Đổi cả đội giữa omni 3 bánh và vi sai 2 bánh (giữ nguyên vị trí và việc đang làm)."""
+        self.robot_kind = "DIFF" if self.robot_kind == "OMNI" else "OMNI"
+        for a in self.agents:
+            a.set_robot_kind(self.robot_kind)
+        return self.robot_kind
 
     def refresh_all_lidars(self, force_map_update: bool = False) -> None:
         """Scan 360-deg LiDAR for every robot (seeing walls, tables, humans, AND peer robots)."""
@@ -154,10 +186,15 @@ class FleetManager:
                 dyn = np.vstack([ped_circles, peer_arr]) if len(ped_circles) > 0 else peer_arr
             else:
                 dyn = ped_circles
+            # Mô phỏng vật lý: tia LiDAR bắn từ vị trí THẬT của robot
             scan = a.lidar.scan(a.robot.x, a.robot.y, a.robot.theta, self.env.static_aabbs, dyn)
+            if a.localizer is not None:
+                a.localizer.step(a.robot.pose, scan.ranges, a.lidar.max_range)
+                scan = self._scan_in_estimated_frame(scan, a.localizer.pose, a.lidar._rel_angles)
             a.last_scan = scan
             if do_map:
-                self.occ_grid.update(a.robot.x, a.robot.y, scan.ray_endpoints, scan.hit_mask)
+                ox, oy = scan.origin
+                self.occ_grid.update(ox, oy, scan.ray_endpoints, scan.hit_mask)
 
     # ------------------------------------------------------------------
     # Kitchen Pickup / Return Slot Allocation (Prevents Multi-Robot Pile-Up)
@@ -254,7 +291,7 @@ class FleetManager:
                 # Swept-corridor projection in robot i's frame:
                 # Peers already cleanly offset in the opposite passing lane (lat >= 0.90 m)
                 # must NEVER trigger a false V2V hold!
-                ci, si = math.cos(ai.robot.theta), math.sin(ai.robot.theta)
+                ci, si = math.cos(ai.robot.heading), math.sin(ai.robot.heading)
                 fwd = dx * ci + dy * si
                 lat = abs(-dx * si + dy * ci)
 
@@ -288,7 +325,7 @@ class FleetManager:
                 if not peer_has_row:
                     continue
 
-                cj, sj = math.cos(aj.robot.theta), math.sin(aj.robot.theta)
+                cj, sj = math.cos(aj.robot.heading), math.sin(aj.robot.heading)
                 head_on = (ci * cj + si * sj) < -0.50
                 lat_in_peer = abs(-dx * sj + dy * cj)
 
@@ -318,14 +355,12 @@ class FleetManager:
                 # Skip yield when safely offset in a parallel lane (and for head-on, require BOTH lanes clear!)
                 if (lat >= 0.88 and lat_in_peer >= 0.88) or (not head_on and lat >= 0.88):
                     continue
-                ang_i_to_j = abs(normalize_angle(math.atan2(dy, dx) - ai.robot.theta))
+                ang_i_to_j = abs(normalize_angle(math.atan2(dy, dx) - ai.robot.heading))
                 if ang_i_to_j > math.radians(70.0):
                     continue
 
-                vix = ai.robot.v * ci
-                viy = ai.robot.v * si
-                vjx = aj.robot.v * cj
-                vjy = aj.robot.v * sj
+                vix, viy = ai.robot.vel_world
+                vjx, vjy = aj.robot.vel_world
                 closing = ((vix - vjx) * dx + (viy - vjy) * dy) / max(dist, 1e-6)
 
                 lane_overlap = min(lat, lat_in_peer) if head_on else lat
@@ -359,7 +394,7 @@ class FleetManager:
         self,
         dt: float,
         sim_time: float,
-        manual_cmd: Tuple[float, float] = (0.0, 0.0),
+        manual_cmd: Tuple[float, float, float] = (0.0, 0.0, 0.0),
     ) -> Optional[str]:
         """Advance humans, 5-robot LiDAR scans, priority DWA/Manual controls & audits."""
         # 1. Step humans with ALL 5 robot circles (humans yield/stop if robot can't avoid!)
@@ -386,11 +421,12 @@ class FleetManager:
             if a.mode == "MANUAL":
                 # Manual keyboard driving strictly obeys differential drive kinematics & 1-step V_d!
                 # Pre-test candidate pose BEFORE step(dt) so walls never corrupt trail or over-drain battery.
-                v_des, w_des = manual_cmd if i == self.selected_idx else (0.0, 0.0)
-                prev_vl, prev_vr, prev_v, prev_w = a.robot.v_l, a.robot.v_r, a.robot.v, a.robot.omega
-                a.robot.set_velocity_vw(v_des, w_des, dt=dt)
-                cand_x = a.robot.x + a.robot.v * math.cos(a.robot.theta) * dt
-                cand_y = a.robot.y + a.robot.v * math.sin(a.robot.theta) * dt
+                fwd_des, left_des, w_des = manual_cmd if i == self.selected_idx else (0.0, 0.0, 0.0)
+                prev_state = a.robot.save_velocity_state()
+                a.robot.set_velocity_body(fwd_des, left_des, w_des, dt=dt)
+                vwx, vwy = a.robot.vel_world
+                cand_x = a.robot.x + vwx * dt
+                cand_y = a.robot.y + vwy * dt
 
                 col_static, _ = self.env.check_robot_collision(cand_x, cand_y, a.robot.radius, include_pedestrians=False)
                 col_peer = any(
@@ -399,8 +435,8 @@ class FleetManager:
                 )
                 if col_static or col_peer:
                     # Restore pre-tick velocity then apply exact 1-step V_d brake toward (0, 0) without penetrating!
-                    a.robot.v_l, a.robot.v_r, a.robot.v, a.robot.omega = prev_vl, prev_vr, prev_v, prev_w
-                    a.robot.set_velocity_vw(0.0, 0.0, dt=dt)
+                    a.robot.restore_velocity_state(prev_state)
+                    a.robot.set_velocity_world(0.0, 0.0, 0.0, dt=dt)
                     a.robot._update_battery(dt)
                     dx, dy = 0.0, 0.0
                     a.manual_contact_warn = True
@@ -425,7 +461,7 @@ class FleetManager:
                 ev = a.step_dwell_timers(dt, sim_time)
                 if ev:
                     latest_msg = ev
-                a.robot.set_velocity_vw(0.0, 0.0, dt=dt)
+                a.robot.set_velocity_world(0.0, 0.0, 0.0, dt=dt)
                 dx, dy, _ = a.robot.step(dt)
                 a.logger.record_step(
                     sim_time=sim_time, dt=dt, dx=dx, dy=dy,
@@ -440,14 +476,14 @@ class FleetManager:
             scan = a.last_scan
             hits = scan.hit_points_world if scan is not None else np.empty((0, 2), dtype=np.float64)
             nav_info = a.navigator.compute_control(
-                pose=a.robot.pose,
-                vel=(a.robot.v, a.robot.omega),
+                pose=a.est_pose,
+                vel=a.robot.vel3,
                 lidar_hits_world=hits,
                 sim_time=sim_time,
                 v_max_override=v_caps[i],
                 force_replan=force_replans[i],
             )
-            a.robot.set_velocity_vw(nav_info.v_cmd, nav_info.omega_cmd, dt=dt)
+            a.robot.set_velocity_world(nav_info.vx_cmd, nav_info.vy_cmd, nav_info.omega_cmd, dt=dt)
             dx, dy, _ = a.robot.step(dt)
 
             if a.last_yield_reason and not nav_info.reached:

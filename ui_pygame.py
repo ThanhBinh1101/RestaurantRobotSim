@@ -19,6 +19,8 @@ import config as cfg
 from dispatcher import OrderDispatcher
 from environment import RestaurantEnvironment
 from fleet import FleetManager
+from kinematics_omni import WHEEL_ANGLES
+from map_art import HoiAnMapArt
 from orders import ASSIGNED, DELIVERING, STATUS_TEXT, WAITING, OrderBook
 from robot_agent import RobotAgent
 
@@ -135,11 +137,12 @@ class RestaurantUI:
         self._text_cache: Dict[Tuple[int, str, Tuple[int, int, int]], pygame.Surface] = {}
 
         # Lớp hiển thị
-        self.layers: Dict[str, bool] = {"lidar": True, "path": True, "explored": False, "dwa": True, "occ": False}
+        self.layers: Dict[str, bool] = {"lidar": True, "path": True, "explored": False, "dwa": True, "occ": False, "loc": False}
         self.paused = False
         self.toast = ""
         self.show_help = False
 
+        self.art = HoiAnMapArt(env, self.screen)
         self._static_map = self._bake_static_map()
         self._occ_surface: Optional[pygame.Surface] = None
         self._occ_frame = 0
@@ -188,85 +191,11 @@ class RestaurantUI:
     # Bản đồ tĩnh (vẽ một lần)
     # ------------------------------------------------------------------
     def _bake_static_map(self) -> pygame.Surface:
-        s = pygame.Surface((MAP_W, MAP_H))
-        s.fill(C["floor"])
-        for gx in range(0, int(cfg.MAP_WIDTH) + 1):
-            pygame.draw.line(s, C["grid"], w2s(gx, 0), w2s(gx, cfg.MAP_HEIGHT))
-        for gy in range(0, int(cfg.MAP_HEIGHT) + 1):
-            pygame.draw.line(s, C["grid"], w2s(0, gy), w2s(cfg.MAP_WIDTH, gy))
-        for (x, y, w, h), col, _ in ZONES:
-            pygame.draw.rect(s, C[col], wrect(x, y, w, h))
+        """Bản đồ nhà hàng phong cách Hội An (vẽ sẵn một lần, xem map_art.py)."""
+        surf = pygame.Surface((MAP_W, MAP_H))
+        self.art.bake(surf)
+        return surf
 
-        # Ô đỗ robot K1..K8
-        for i, (bx, by) in enumerate(cfg.ROBOT_BAYS):
-            half = cfg.BAY_PAD_SIZE / 2.0
-            r = wrect(bx - half, by - half, cfg.BAY_PAD_SIZE, cfg.BAY_PAD_SIZE)
-            pygame.draw.rect(s, (160, 200, 196), r, 2, border_radius=4)
-            img = self.f_tiny.render(f"K{i + 1}", True, (90, 140, 136))
-            s.blit(img, img.get_rect(midtop=(r.centerx, r.bottom + 1) if by > 13 else (r.centerx, r.top - 12)))
-
-        # Điểm nhận món
-        px, py = w2s(*cfg.KITCHEN_PICKUP_POINT)
-        pygame.draw.circle(s, (234, 179, 8), (px, py), 6, 2)
-
-        # Thiết bị bếp (trang trí)
-        for rx, ry, rw, rh in (cfg.KITCHEN_PREP_RECT, cfg.KITCHEN_STOVE_RECT, cfg.KITCHEN_SINK_RECT):
-            pygame.draw.rect(s, (196, 206, 214), wrect(rx, ry, rw, rh), border_radius=3)
-
-        # Vật cản tĩnh
-        for rect in self.env.static_rects:
-            r = wrect(rect.x, rect.y, rect.w, rect.h)
-            if rect.kind == "wall":
-                pygame.draw.rect(s, C["wall"], r)
-            elif rect.kind in ("counter", "bar", "bench"):
-                pygame.draw.rect(s, C["counter"], r, border_radius=2)
-            elif rect.kind == "divider":
-                pygame.draw.rect(s, C["divider"], r)
-            elif rect.kind in ("plant", "stool"):
-                pygame.draw.ellipse(s, C["plant"] if rect.kind == "plant" else C["counter"], r)
-            elif rect.kind == "chair":
-                pygame.draw.rect(s, C["chair"], r, border_radius=3)
-
-        # Cửa vào
-        dx, dy, dw, dh = cfg.ENTRANCE_DOOR_RECT
-        pygame.draw.rect(s, (125, 180, 220), wrect(dx, dy, dw, dh + 0.02))
-
-        # Bàn
-        for tbl in self.env.tables:
-            cx, cy = tbl.center
-            fill = C["table_vip"] if tbl.is_vip else C["table"]
-            if tbl.shape in ("round", "umbrella"):
-                rad = int(tbl.radius * PPM)
-                pygame.draw.circle(s, fill, w2s(cx, cy), rad)
-                pygame.draw.circle(s, C["table_edge"], w2s(cx, cy), rad, 2)
-            else:
-                tw, th = tbl.size
-                r = wrect(cx - tw / 2, cy - th / 2, tw, th)
-                pygame.draw.rect(s, fill, r, border_radius=4)
-                pygame.draw.rect(s, C["table_edge"], r, 2, border_radius=4)
-            img = self.f_table.render(tbl.label, True, C["label"])
-            s.blit(img, img.get_rect(center=w2s(cx, cy)))
-
-        # Nhãn khu vực
-        for (x, y, w, h), _, name in ZONES:
-            img = self.f_zone.render(name, True, C["zone_text"])
-            if name == "QUẦY BAR":
-                pos = w2s(x + w / 2 + 0.4, 13.88)
-            elif name == "NHÀ BẾP":
-                pos = w2s(x + w / 2, y + h - 0.95)
-            elif name == "KHU TẬP KẾT ROBOT":
-                pos = w2s(x + w / 2, y + h / 2)
-            else:
-                pos = w2s(x + w / 2, y + h - 0.40)
-            s.blit(img, img.get_rect(center=pos))
-        img = self.f_tiny.render("QUẦY RA MÓN", True, (255, 255, 255))
-        s.blit(img, img.get_rect(center=w2s(cfg.PASS_COUNTER_RECT.x + cfg.PASS_COUNTER_RECT.w / 2,
-                                            cfg.PASS_COUNTER_RECT.y + cfg.PASS_COUNTER_RECT.h / 2)))
-        return s
-
-    # ------------------------------------------------------------------
-    # Các lớp động trên bản đồ
-    # ------------------------------------------------------------------
     def _draw_occ_overlay(self, fleet: FleetManager) -> None:
         self._occ_frame += 1
         if self._occ_surface is None or self._occ_frame % 10 == 0:
@@ -340,6 +269,25 @@ class RestaurantUI:
         for hx, hy in scan.hit_points_world:
             pygame.draw.circle(self.screen, C["lidar_hit"], w2s(hx, hy), 2)
 
+    def _draw_localization(self, agent: RobotAgent) -> None:
+        """Các hạt MCL, tư thế ước lượng (dấu +) và tư thế chỉ theo odometry (vòng xám) của robot đang chọn."""
+        loc = agent.localizer
+        if loc is None:
+            return
+        for px, py in loc.particles()[::2]:
+            self.screen.set_at(w2s(px, py), (255, 70, 200))
+        ex, ey, eth = loc.pose
+        c = w2s(ex, ey)
+        pygame.draw.line(self.screen, (255, 70, 200), (c[0] - 7, c[1]), (c[0] + 7, c[1]), 2)
+        pygame.draw.line(self.screen, (255, 70, 200), (c[0], c[1] - 7), (c[0], c[1] + 7), 2)
+        ox, oy, oth = loc.odom
+        o = w2s(ox, oy)
+        pygame.draw.circle(self.screen, (90, 90, 96), o, int(agent.robot.radius * PPM), 2)
+        f = oth + agent.robot.FRONT_OFFSET
+        pygame.draw.line(self.screen, (90, 90, 96), o, w2s(ox + 0.4 * math.cos(f), oy + 0.4 * math.sin(f)), 2)
+        img = self.f_tiny.render("odom", True, (70, 70, 76))
+        self.screen.blit(img, (o[0] + 8, o[1] + 6))
+
     def _draw_table_calls(self, book: OrderBook, now_s: float) -> None:
         pulse = 0.5 + 0.5 * math.sin(now_s * 6.0)
         for call in book.active_calls():
@@ -371,18 +319,14 @@ class RestaurantUI:
             self.screen.blit(img, img.get_rect(center=br.center))
 
     def _draw_people(self) -> None:
-        for p in self.env.pedestrians:
-            pos = w2s(p.x, p.y)
-            rad = int(p.radius * PPM)
-            if p.state == "SEATED":
-                pygame.draw.circle(self.screen, C["customer_seated"], pos, rad - 2)
-                continue
-            col = C["staff"] if p.role == "STAFF" else C["customer"]
-            pygame.draw.circle(self.screen, col, pos, rad)
-            pygame.draw.circle(self.screen, (255, 255, 255), pos, rad, 1)
-            hx = p.x + math.cos(p.heading) * p.radius * 0.9
-            hy = p.y + math.sin(p.heading) * p.radius * 0.9
-            pygame.draw.line(self.screen, (255, 255, 255), pos, w2s(hx, hy), 2)
+        self.art.draw_people(self.env.pedestrians)
+
+    def _draw_kitchen(self, fleet: FleetManager, book: OrderBook, now_s: float) -> None:
+        """Đầu bếp nấu khi có bàn gọi; món đã xong nằm trên QUẦY RA MÓN chờ robot tới lấy."""
+        # Đang nấu: bàn đã gọi mà robot chưa tới quầy; xong: robot đang đứng lấy món ở quầy
+        n_ready = sum(1 for a in fleet.agents if a.state == "LOADING")
+        n_cooking = max(0, sum(1 for c in book.active_calls() if c.status in (WAITING, ASSIGNED)) - n_ready)
+        self.art.draw_kitchen(now_s, n_cooking, n_ready)
 
     def _draw_robot(self, agent: RobotAgent, selected: bool) -> None:
         rb = agent.robot
@@ -393,8 +337,18 @@ class RestaurantUI:
         corners = [w2s(x, y) for x, y in rb.get_corners()]
         pygame.draw.polygon(self.screen, agent.color_rgb, corners)
         pygame.draw.polygon(self.screen, (20, 20, 24), corners, 2)
-        hx = rb.x + math.cos(rb.theta) * rb.length * 0.55
-        hy = rb.y + math.sin(rb.theta) * rb.length * 0.55
+        if rb.KIND == "OMNI":
+            # 3 bánh omni A1, A2, A3 nằm dọc theo cạnh tam giác
+            for (wx, wy), a in zip(rb.get_wheel_positions(), WHEEL_ANGLES):
+                t = rb.theta + a + math.pi / 2.0
+                hl = 0.07
+                p0 = w2s(wx - hl * math.cos(t), wy - hl * math.sin(t))
+                p1 = w2s(wx + hl * math.cos(t), wy + hl * math.sin(t))
+                pygame.draw.line(self.screen, (25, 25, 30), p0, p1, 5)
+        f = rb.front_angle
+        reach = rb.circumradius * 0.95
+        hx = rb.x + math.cos(f) * reach
+        hy = rb.y + math.sin(f) * reach
         pygame.draw.line(self.screen, (255, 255, 255), pos, w2s(hx, hy), 3)
         if rb.carrying_food:
             pygame.draw.circle(self.screen, C["food"], pos, 5)
@@ -422,6 +376,9 @@ class RestaurantUI:
         self._mouse = pygame.mouse.get_pos()
         self.screen.blit(self._static_map, (0, 0))
         sel = fleet.selected_agent
+        self.art.screen = self.screen
+        self._draw_kitchen(fleet, dispatcher.book, now_s)
+        self.art.draw_entrance_queue(now_s)
 
         if self.layers["occ"]:
             self._draw_occ_overlay(fleet)
@@ -438,6 +395,8 @@ class RestaurantUI:
             self._draw_path(sel, bold=True)
         if self.layers["dwa"]:
             self._draw_dwa(sel)
+        if self.layers["loc"]:
+            self._draw_localization(sel)
         self._draw_people()
         for a in fleet.agents:
             self._draw_robot(a, a is sel)
@@ -476,11 +435,13 @@ class RestaurantUI:
     def _draw_help(self) -> None:
         lines = [
             "PHÍM TẮT",
-            "1..8        Chọn robot            Tab      Chuyển Tự động / Lái tay",
-            "WASD/←↑→↓   Lái robot (chế độ tay) G        Đổi A* <-> Dijkstra",
+            "1..5        Chọn robot            Tab      Chuyển Tự động / Lái tay",
+            "W/S         Tiến / lùi             G        Đổi A* <-> Dijkstra",
+            "A/D         Omni: đi ngang; vi sai: quay   Q/E ←/→  Xoay",
+            "T           Đổi omni 3 bánh <-> vi sai 2 bánh",
             "+ / -       Thêm / bớt robot       K        Robot đang chọn về bếp",
             "B           Thử pin yếu (18%)      C        Bật/tắt khách tự vào",
-            "L P E D M   Bật/tắt các lớp: LiDAR, Đường đi, Ô đã duyệt, DWA, Bản đồ LiDAR",
+            "L P E D M O Lớp: LiDAR, Đường đi, Ô duyệt, DWA, Bản đồ, Định vị (hạt MCL)",
             "Space       Tạm dừng               R        Đặt lại mô phỏng",
             "F11         Toàn màn hình / cửa sổ  Esc      Thoát toàn màn hình / thoát",
             "Chuột       Bấm bàn = gọi robot; bấm sàn = robot đang chọn đi tới điểm đó",
@@ -527,14 +488,15 @@ class RestaurantUI:
 
         # --- Điều khiển
         y = self._section("ĐIỀU KHIỂN", 36)
-        bw3 = (W - 12) // 3
-        alg_col = C["btn_on"] if fleet.algorithm == "A*" else (176, 70, 10)
-        self._button("algo", pygame.Rect(L, y, bw3, 26), f"{fleet.algorithm} + DWA", alg_col)
-        mode_col = C["btn_green"] if sel.mode == "AUTO" else (128, 62, 184)
-        self._button("mode", pygame.Rect(L + bw3 + 6, y, bw3, 26), "Tự động" if sel.mode == "AUTO" else "Lái tay", mode_col)
-        self._button("home", pygame.Rect(L + 2 * (bw3 + 6), y, bw3, 26), "Về bếp")
-        y += 32
         bw4 = (W - 18) // 4
+        alg_col = C["btn_on"] if fleet.algorithm == "A*" else (176, 70, 10)
+        self._button("algo", pygame.Rect(L, y, bw4, 26), f"{fleet.algorithm} + DWA", alg_col)
+        kind_col = (14, 116, 144) if fleet.robot_kind == "OMNI" else (120, 90, 30)
+        self._button("kind", pygame.Rect(L + bw4 + 6, y, bw4, 26), cfg.ROBOT_KIND_TEXT[fleet.robot_kind], kind_col)
+        mode_col = C["btn_green"] if sel.mode == "AUTO" else (128, 62, 184)
+        self._button("mode", pygame.Rect(L + 2 * (bw4 + 6), y, bw4, 26), "Tự động" if sel.mode == "AUTO" else "Lái tay", mode_col)
+        self._button("home", pygame.Rect(L + 3 * (bw4 + 6), y, bw4, 26), "Về bếp")
+        y += 32
         self._button("add_robot", pygame.Rect(L, y, bw4, 26), "+ Robot")
         self._button("rem_robot", pygame.Rect(L + bw4 + 6, y, bw4, 26), "− Robot")
         self._button("customers", pygame.Rect(L + 2 * (bw4 + 6), y, bw4, 26),
@@ -542,8 +504,9 @@ class RestaurantUI:
                      C["btn_green"] if self.env.auto_customers else C["btn"])
         self._button("pause", pygame.Rect(L + 3 * (bw4 + 6), y, bw4, 26), "Tiếp tục" if self.paused else "Tạm dừng")
         y += 32
-        layer_defs = (("lidar", "LiDAR"), ("path", "Đường đi"), ("explored", "Ô duyệt"), ("dwa", "DWA"), ("occ", "Bản đồ"))
-        bw5 = (W - 24) // 5
+        layer_defs = (("lidar", "LiDAR"), ("path", "Đường đi"), ("explored", "Ô duyệt"), ("dwa", "DWA"),
+                      ("occ", "Bản đồ"), ("loc", "Định vị"))
+        bw5 = (W - 6 * (len(layer_defs) - 1)) // len(layer_defs)
         for i, (k, lbl) in enumerate(layer_defs):
             self._button("layer_" + k, pygame.Rect(L + i * (bw5 + 6), y, bw5, 22), lbl,
                          C["btn_on"] if self.layers[k] else C["btn"])
@@ -567,7 +530,7 @@ class RestaurantUI:
 
         # --- Robot đang chọn
         y = self._section(sel.name, y)
-        card = pygame.Rect(L, y, W, 76)
+        card = pygame.Rect(L, y, W, 93)
         pygame.draw.rect(self.screen, C["card"], card, border_radius=8)
         plan = sel.navigator.current_plan
         plan_txt = "—"
@@ -585,14 +548,15 @@ class RestaurantUI:
         low = sel.robot.battery_pct <= cfg.BATTERY_LOW_WARN
         rows = [
             ("Trạng thái", state_txt, C["text"]),
-            ("Vận tốc", f"{sel.robot.v:.2f} m/s · {sel.robot.omega:+.2f} rad/s", C["text"]),
+            ("Vận tốc", self._velocity_text(sel), C["text"]),
             ("Pin", f"{sel.robot.battery_pct:.0f}%", C["bad"] if low else C["text"]),
             ("Đường đi", plan_txt, C["text"]),
+            ("Định vị", self._loc_text(sel), C["text"]),
         ]
         for i, (k, v, col) in enumerate(rows):
             self._text(k, self.f_small, C["muted"], (card.x + 10, card.y + 6 + 17 * i))
             self._text(v, self.f_small, col, (card.x + 92, card.y + 6 + 17 * i))
-        y += 84
+        y += 101
 
         # --- LiDAR & bản đồ
         lw, vh = 205, 150
@@ -606,11 +570,26 @@ class RestaurantUI:
         # --- Hàng đợi & kế hoạch
         self._draw_queue(dispatcher, now_s, pygame.Rect(L, y, W, MAP_H - y - 8))
 
+    @staticmethod
+    def _velocity_text(agent: RobotAgent) -> str:
+        rb = agent.robot
+        if rb.KIND == "OMNI":
+            w1, w2, w3 = rb.wheel_speeds
+            return f"{rb.v:.2f} m/s · {rb.omega:+.2f} rad/s · bánh {w1:+.1f} {w2:+.1f} {w3:+.1f}"
+        return f"{rb.v:.2f} m/s · {rb.omega:+.2f} rad/s · bánh {rb.v_l:+.1f} {rb.v_r:+.1f}"
+
+    @staticmethod
+    def _loc_text(agent: RobotAgent) -> str:
+        loc = agent.localizer
+        if loc is None:
+            return "vị trí thật"
+        return f"MCL sai {loc.err_est * 100:.0f} cm · chỉ odometry sai {loc.err_odom * 100:.0f} cm"
+
     def _draw_local_view(self, agent: RobotAgent, rect: pygame.Rect) -> None:
         """Cửa sổ 8x8 m quanh robot: điểm LiDAR, vật cản động được theo dõi (cụm) và vận tốc ước lượng."""
         pygame.draw.rect(self.screen, (14, 16, 20), rect, border_radius=6)
         scale = rect.h / 7.0         # cửa sổ cao 7 m
-        cx, cy = agent.robot.x, agent.robot.y
+        cx, cy, est_th = agent.est_pose
 
         def tf(x: float, y: float) -> Tuple[int, int]:
             return int(rect.centerx + (x - cx) * scale), int(rect.centery - (y - cy) * scale)
@@ -632,8 +611,9 @@ class RestaurantUI:
         if best is not None and len(best) > 1 and agent.navigator.goal is not None:
             pygame.draw.lines(self.screen, C["dwa_best"], False, [tf(x, y) for x, y in best], 2)
         pygame.draw.circle(self.screen, agent.color_rgb, tf(cx, cy), int(agent.robot.radius * scale))
-        hx = cx + math.cos(agent.robot.theta) * 0.5
-        hy = cy + math.sin(agent.robot.theta) * 0.5
+        front = est_th + agent.robot.FRONT_OFFSET
+        hx = cx + math.cos(front) * 0.5
+        hy = cy + math.sin(front) * 0.5
         pygame.draw.line(self.screen, (255, 255, 255), tf(cx, cy), tf(hx, hy), 2)
         self.screen.set_clip(None)
 

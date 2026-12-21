@@ -16,7 +16,7 @@ Tài liệu trạng thái dự án: kiến trúc, quy ước, đối chiếu yê
 | 1 | Bàn cố định, có ghế, đánh số | 17 bàn B1–B12, P1–P3, VIP 1–2 (102 ghế) trong `config.build_restaurant_tables()` | R1, nav-3 |
 | 2 | Người di chuyển liên tục | `environment.py`: khách vào → ngồi → ra; nhân viên đi tuần | nav-5, nav-13 |
 | 3 | Nhiều robot | 1..8 robot, nút/phím `+` `−` (`FleetManager.add_robot/remove_robot`) | R3 |
-| 4 | Điểm tập kết: nhà bếp | Khu tập kết K1–K8 sát tường bếp, cạnh quầy ra món; robot chờ và sạc tại đây | R4+R6 |
+| 4 | Điểm tập kết: nhà bếp | 5 trạm sạc S1–S5 sát tường bếp, cạnh quầy ra món; robot chờ và sạc tại đây | R4+R6 |
 | 5 | Manual: chọn robot, lái tay | Bấm robot / phím 1–8, `Tab`, `WASD`/mũi tên; chặn đâm tường | R5 |
 | 6 | Auto: bếp → bàn → bếp | Máy trạng thái trong `robot_agent.py` | R4+R6 |
 | 7 | A*, Dijkstra + DWA | `planners.py`; phím `G` đổi thuật toán cho cả đội | nav-3, R7 |
@@ -54,5 +54,5 @@ Robot chỉ biết vật cản động qua điểm LiDAR (kiểm tra tự độn
 
 ## 5. Mặt bằng (26 m × 20 m)
 - Nhà bếp (trên phải) + quầy ra món `(16.30, 15.05)`, điểm nhận món `(17.75, 14.15)`.
-- **Khu tập kết robot** `x ∈ [19.2, 25.7], y ∈ [10.8, 15.2]`: 8 ô K1–K8 (hai hàng y = 14.35 và 11.65).
+- **Khu tập kết robot** `x ∈ [19.0, 23.1], y ∈ [10.8, 15.2]`: 5 trạm sạc S1–S5 (hàng trên y = 14.35, hàng dưới y = 11.65); bên phải là WC.
 - VIP 1 (trên trái), VIP 2 (dưới trái), quầy bar (giữa trên), khu ăn chính B1–B12, sân vườn P1–P3, sảnh + cửa vào (dưới).

@@ -2,8 +2,9 @@
 environment.py — Thế giới nhà hàng 26 m x 20 m: vật cản tĩnh, bàn ghế và người di chuyển.
 
 Hai loại người (chướng ngại vật động, di chuyển liên tục):
-  1. CUSTOMER (khách): vào từ cửa -> đi tới một ghế trống -> ngồi xuống -> sau vài giây
-     bấm nút GỌI ROBOT tại bàn -> ăn -> đứng dậy và đi ra cửa.
+  1. CUSTOMER (khách): vào từ cửa -> XẾP HÀNG theo dây nhung 3 làn -> BẢO VỆ mời vào khi
+     còn ghế và cổng thông thoáng -> đi tới ghế trống -> ngồi xuống -> sau vài giây bấm nút
+     GỌI ROBOT tại bàn -> ăn -> đứng dậy và ra về bằng LỐI RA gần nhất (VIP có lối riêng).
   2. STAFF (nhân viên): đi tuần liên tục theo vòng quanh khu ăn.
 
 Robot KHÔNG đọc vị trí người từ đây: planner chỉ nhận điểm LiDAR (xem fleet.py).
@@ -17,6 +18,7 @@ import math
 import numpy as np
 
 import config as cfg
+import map_style as ms
 
 Circle = Tuple[float, float, float]
 
@@ -35,7 +37,7 @@ class Pedestrian:
     style_idx: int
 
     role: str = "CUSTOMER"            # "CUSTOMER" | "STAFF"
-    state: str = "ENTERING"           # "ENTERING" | "SEATED" | "LEAVING" | "PATROL"
+    state: str = "ENTERING"           # "QUEUED" | "ENTERING" | "SEATED" | "LEAVING" | "PATROL"
     assigned_table: Optional[str] = None
     assigned_seat_id: Optional[int] = None
     seat_center: Optional[Tuple[float, float]] = None
@@ -48,6 +50,10 @@ class Pedestrian:
     stall_s: float = 0.0
     patrol_idx: int = -1
     patrol_dir: int = 1
+    called_robot: bool = False        # Đã bấm nút gọi robot (đèn trên đầu khách)
+    exit_point: Tuple[float, float] = cfg.EXIT_POS
+    queue_slot: int = -1              # Ô đang được xếp trong hàng chờ (0 = đầu hàng, sát cổng)
+    queue_cursor: int = -1            # Ô đang đi tới dọc theo hàng hình rắn
 
 
 class _HumanAisleRouter:
@@ -214,6 +220,7 @@ class RestaurantEnvironment:
         self.walls: List[cfg.RectSpec] = cfg.build_static_walls()
         self.tables: List[cfg.TableSpec] = cfg.build_restaurant_tables()
         self.kitchen_pickup = cfg.KITCHEN_PICKUP_POINT
+        self.charging_docks = cfg.ROBOT_BAYS          # 5 trạm sạc S1–S5
 
         # Mọi vật cản tĩnh: tường, quầy, ghế bar, ghế chờ, chậu cây, mặt bàn, ghế
         self.static_rects: List[cfg.RectSpec] = list(self.walls)
@@ -242,6 +249,11 @@ class RestaurantEnvironment:
         self.auto_customers: bool = bool(auto_customers)
         self._spawn_timer_s: float = 1.0
         self._num_staff = int(num_staff)
+        # Hàng chờ trước cổng + bảo vệ
+        self.guard_gate_open: bool = False
+        self._guard_open_timer_s: float = 0.0
+        self._guard_release_timer_s: float = 0.0
+        self._arrivals_pending: int = 0
 
         self.reset_people(num_staff, num_customers, initial_robot_positions)
 
@@ -270,6 +282,15 @@ class RestaurantEnvironment:
 
     def get_table_seated_count(self, label: str) -> int:
         return sum(1 for p in self.pedestrians if p.assigned_table == label and p.state == "SEATED")
+
+    def queue_count(self) -> int:
+        return sum(1 for p in self.pedestrians if p.state == "QUEUED")
+
+    def clear_table_call(self, label: str) -> None:
+        """Robot đã phục vụ bàn -> tắt đèn gọi của khách ở bàn đó."""
+        for p in self.pedestrians:
+            if p.assigned_table == label:
+                p.called_robot = False
 
     def drain_table_calls(self) -> List[str]:
         """Trả về danh sách bàn vừa bấm nút gọi robot (mỗi lần gọi chỉ trả một lần)."""
@@ -350,7 +371,7 @@ class RestaurantEnvironment:
         free = [(t, s) for t in self.tables for s in t.seats if (t.label, s.seat_id) not in self._occupied_seats]
         if not free:
             return None
-        sx, sy = cfg.ENTRANCE_POS
+        sx, sy = ms.GUARD_GATE_EXIT_PT
         if not self._spawn_point_ok(sx, sy, robot_positions):
             return None
         tbl, seat = free[int(self._rng.integers(0, len(free)))]
@@ -371,6 +392,109 @@ class RestaurantEnvironment:
         self._next_ped_id += 1
         self.pedestrians.append(ped)
         return ped
+
+    # ------------------------------------------------------------------
+    # Hàng chờ trước cổng & bảo vệ
+    # ------------------------------------------------------------------
+    _QUEUE_LEN = 12                    # 3 làn x 4 ô dây nhung
+    _QUEUE_ENTRY = (11.62, 0.62)       # Chỗ khách bước vào từ cửa chính (cuối hàng)
+
+    def _queue_point(self, idx: int) -> Tuple[float, float]:
+        return self._QUEUE_ENTRY if idx >= self._QUEUE_LEN else ms.ENTRANCE_QUEUE_SLOTS[idx]
+
+    def enqueue_customer(self, check_entry: bool = True) -> Optional[Pedestrian]:
+        """Khách mới đến: vào cửa và đứng vào cuối hàng chờ."""
+        n_q = self.queue_count()
+        if n_q >= cfg.QUEUE_MAX_LEN:
+            return None
+        ex, ey = self._QUEUE_ENTRY
+        if check_entry and any(math.hypot(ex - p.x, ey - p.y) < 2.0 * cfg.PEDESTRIAN_RADIUS + 0.05 for p in self.pedestrians):
+            return None
+        ped = Pedestrian(
+            ped_id=self._next_ped_id, x=ex, y=ey, vx=0.0, vy=0.0, heading=math.pi / 2.0,
+            radius=cfg.PEDESTRIAN_RADIUS, speed=float(self._rng.uniform(cfg.PEDESTRIAN_SPEED_MIN, cfg.PEDESTRIAN_SPEED_MAX)),
+            target=(ex, ey), style_idx=int(self._rng.integers(1, 8)), role="CUSTOMER", state="QUEUED",
+            queue_slot=n_q, queue_cursor=self._QUEUE_LEN,
+        )
+        self._next_ped_id += 1
+        self.pedestrians.append(ped)
+        return ped
+
+    def _step_queued(self, p: Pedestrian, dt: float) -> None:
+        """Khách trong hàng đi dọc dây nhung (hình rắn) tới ô của mình rồi đứng chờ."""
+        tx, ty = self._queue_point(p.queue_cursor)
+        dx, dy = tx - p.x, ty - p.y
+        d = math.hypot(dx, dy)
+        if d < 0.05 and p.queue_cursor > p.queue_slot:
+            p.queue_cursor -= 1
+            tx, ty = self._queue_point(p.queue_cursor)
+            dx, dy = tx - p.x, ty - p.y
+            d = math.hypot(dx, dy)
+        # Không dẫm lên người đứng trước
+        ahead = [o for o in self.pedestrians if o.state == "QUEUED" and o.queue_slot < p.queue_slot]
+        step = min(d, 0.8 * p.speed * dt)
+        if d > 1e-6 and step > 0.0:
+            nx, ny = p.x + dx / d * step, p.y + dy / d * step
+            if all(math.hypot(nx - o.x, ny - o.y) >= 2.0 * p.radius + 0.02 or
+                   math.hypot(nx - o.x, ny - o.y) > math.hypot(p.x - o.x, p.y - o.y) for o in ahead):
+                p.vx, p.vy = (nx - p.x) / dt, (ny - p.y) / dt
+                p.x, p.y = nx, ny
+                p.heading = math.atan2(dy, dx)
+                return
+        p.vx, p.vy = 0.0, 0.0
+        if p.queue_slot == 0 and p.queue_cursor == 0:
+            p.heading = math.pi / 2.0      # Đầu hàng nhìn vào cổng
+
+    def _step_security_guard(self, dt: float, robot_circles: Optional[List[Circle]]) -> None:
+        """Bảo vệ mời người đầu hàng vào khi: hết khoảng giãn cách, còn ghế, không có robot ở cổng,
+        người trước đã qua khỏi cổng và số khách đang đi vào chưa quá nhiều."""
+        self._guard_open_timer_s = max(0.0, self._guard_open_timer_s - dt)
+        self._guard_release_timer_s = max(0.0, self._guard_release_timer_s - dt)
+        self.guard_gate_open = self._guard_open_timer_s > 0.0
+        head = next((p for p in self.pedestrians if p.state == "QUEUED" and p.queue_slot == 0), None)
+        if head is None or head.queue_cursor != 0 or self._guard_release_timer_s > 0.0:
+            return
+        if math.hypot(head.x - ms.ENTRANCE_QUEUE_SLOTS[0][0], head.y - ms.ENTRANCE_QUEUE_SLOTS[0][1]) > 0.08:
+            return
+        gx, gy = ms.GUARD_GATE_EXIT_PT
+        if robot_circles and any(math.hypot(gx - rx, gy - ry) < ms.GUARD_ROBOT_CLEAR_RADIUS for rx, ry, _ in robot_circles):
+            return
+        if any(p.state != "QUEUED" and p.state != "SEATED" and math.hypot(gx - p.x, gy - p.y) < ms.GUARD_PED_THROAT_RADIUS + 0.30
+               for p in self.pedestrians):
+            return
+        inside = [p for p in self.pedestrians if p.role == "CUSTOMER" and p.state != "QUEUED"]
+        if len(inside) >= cfg.PEOPLE_MAX_CUSTOMERS:
+            return
+        if sum(1 for p in inside if p.state == "ENTERING") >= ms.GUARD_MAX_ACTIVE_ENTERING:
+            return
+        free = [(t, s) for t in self.tables for s in t.seats if (t.label, s.seat_id) not in self._occupied_seats]
+        if not free:
+            return
+        tbl, seat = free[int(self._rng.integers(0, len(free)))]
+        approach = seat.approach_point
+        if not self._is_point_clear_of_static(approach[0], approach[1], cfg.PEDESTRIAN_RADIUS + cfg.PEDESTRIAN_STATIC_PAD):
+            approach = self._router.nearest_free_world(approach)
+        head.state = "ENTERING"
+        head.queue_slot = head.queue_cursor = -1
+        head.assigned_table, head.assigned_seat_id = tbl.label, seat.seat_id
+        head.seat_center, head.seat_approach, head.seat_facing = seat.seat_center, approach, seat.facing_rad
+        self._occupied_seats.add((tbl.label, seat.seat_id))
+        head.waypoints = self._router.route((gx, gy), approach)
+        head.target = (gx, gy)
+        for p in self.pedestrians:
+            if p.state == "QUEUED":
+                p.queue_slot -= 1
+        self._guard_open_timer_s = ms.GUARD_OPEN_ANIM_S
+        self._guard_release_timer_s = ms.GUARD_RELEASE_INTERVAL_S
+        self.guard_gate_open = True
+
+    def _choose_exit(self, p: Pedestrian) -> Tuple[float, float]:
+        """Khách phòng VIP ra lối riêng của phòng; khách khác ra lối công cộng gần nhất."""
+        pool = [d for d in ms.EXIT_DOORS if d.scope == p.assigned_table]
+        if not pool:
+            pool = [d for d in ms.EXIT_DOORS if d.scope == "PUBLIC"]
+        best = min(pool, key=lambda d: math.hypot(d.exit_point[0] - p.x, d.exit_point[1] - p.y))
+        return best.exit_point
 
     def remove_customer(self) -> bool:
         for idx in range(len(self.pedestrians) - 1, -1, -1):
@@ -405,6 +529,10 @@ class RestaurantEnvironment:
         self.pedestrians.clear()
         self._occupied_seats.clear()
         self._pending_calls.clear()
+        self.guard_gate_open = False
+        self._guard_open_timer_s = 0.0
+        self._guard_release_timer_s = 0.0
+        self._arrivals_pending = 0
         self._next_ped_id = 1
         self._spawn_timer_s = 1.0
         n_staff = self._num_staff if num_staff is None else int(num_staff)
@@ -412,6 +540,13 @@ class RestaurantEnvironment:
             self.spawn_staff(robot_positions)
         for _ in range(num_customers):
             self.spawn_customer(robot_positions)
+        if self.auto_customers:
+            # Mở cửa đã có sẵn vài khách đứng xếp hàng
+            for k in range(cfg.QUEUE_INITIAL):
+                ped = self.enqueue_customer(check_entry=False)
+                if ped is not None:
+                    ped.x, ped.y = ms.ENTRANCE_QUEUE_SLOTS[k]
+                    ped.queue_cursor = k
 
     def _release_seat(self, p: Pedestrian) -> None:
         if p.assigned_table is not None and p.assigned_seat_id is not None:
@@ -476,6 +611,7 @@ class RestaurantEnvironment:
             p.call_timer_s -= dt
             if p.call_timer_s <= 0.0 and p.assigned_table is not None:
                 self._pending_calls.append(p.assigned_table)
+                p.called_robot = True
         p.stay_timer_s -= dt
         if p.stay_timer_s > 0.0:
             return
@@ -486,20 +622,32 @@ class RestaurantEnvironment:
         self._release_seat(p)
         p.x, p.y = stand
         p.state = "LEAVING"
-        self._set_route(p, cfg.EXIT_POS)
+        p.called_robot = False
+        p.exit_point = self._choose_exit(p)
+        self._set_route(p, p.exit_point)
 
     def step_pedestrians(self, dt: float, robot_circles: Optional[List[Circle]] = None) -> None:
-        # Khách đến liên tục
+        # Khách đến liên tục -> xếp hàng chờ bảo vệ mời vào
         if self.auto_customers:
             self._spawn_timer_s -= dt
             if self._spawn_timer_s <= 0.0:
-                self.spawn_customer([(c[0], c[1]) for c in (robot_circles or [])])
+                # Khách đến theo nhóm 1–4 người, lần lượt bước vào cuối hàng
+                self._arrivals_pending += int(self._rng.integers(1, 5))
                 self._spawn_timer_s = float(self._rng.uniform(*cfg.CUSTOMER_SPAWN_INTERVAL_S))
+            if self._arrivals_pending > 0:
+                if self.queue_count() >= cfg.QUEUE_MAX_LEN:
+                    self._arrivals_pending = 0          # Hàng quá dài -> khách bỏ đi quán khác
+                elif self.enqueue_customer() is not None:
+                    self._arrivals_pending -= 1
+        self._step_security_guard(dt, robot_circles)
 
         to_remove: List[int] = []
         for i, p in enumerate(self.pedestrians):
             if p.state == "SEATED":
                 self._step_seated(p, dt, robot_circles)
+                continue
+            if p.state == "QUEUED":
+                self._step_queued(p, dt)
                 continue
 
             dx, dy = p.target[0] - p.x, p.target[1] - p.y
@@ -631,7 +779,7 @@ class RestaurantEnvironment:
                         continue
                     self._set_route(p, goal, avoid)
                 elif p.state == "LEAVING":
-                    self._set_route(p, cfg.EXIT_POS, avoid)
+                    self._set_route(p, p.exit_point, avoid)
                 else:
                     self._set_route(p, self._next_patrol_goal(p), avoid)
 

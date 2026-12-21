@@ -1,12 +1,12 @@
 """
 tests/test_navigation.py — Kiểm thử tự động phần lõi điều hướng (không cần cửa sổ).
 
-  1. Động học vi sai, kích thước robot, giới hạn LiDAR
+  1. Động học omni 3 bánh + vi sai 2 bánh, kích thước robot, giới hạn LiDAR
   2. Cách ly cảm biến: planners/costmap KHÔNG đọc vị trí người (chỉ dùng LiDAR)
-  3. Mặt bằng 17 bàn / 102 ghế, 8 ô đỗ ở bếp; A* và Dijkstra cho cùng độ dài, A* duyệt ít ô hơn
+  3. Mặt bằng 17 bàn / 102 ghế, 5 trạm sạc S1–S5 cạnh bếp; A* và Dijkstra cho cùng độ dài, A* duyệt ít ô hơn
   4. Bản đồ chiếm dụng LiDAR (log-odds + Bresenham)
   5. Vòng đời khách: vào -> ngồi -> (gọi robot) -> ra về
-  6. Đi qua nhiều khu: B7, VIP 1, VIP 2, P1, P3, ô K3, quầy ra món
+  6. Đi qua nhiều khu: B7, VIP 1, VIP 2, P1, P3, trạm S3, quầy ra món
   7. Né người đi ngược chiều (chỉ dùng LiDAR)
   8. Né người cắt ngang 90 độ (Dijkstra + DWA)
   9. Lối đi bị chặn -> tự lập lại đường (> 2 s)
@@ -15,13 +15,17 @@ tests/test_navigation.py — Kiểm thử tự động phần lõi điều hư�
  12. Ghế bar, ghế chờ, quầy, chậu cây là vật cản; tới được góc phòng VIP/sân vườn
  13. Đám đông: người nhường robot, không ai đi xuyên qua robot
 
-Chạy:  python tests/test_navigation.py
+Chạy:  python tests/test_navigation.py            (robot omni 3 bánh — mặc định)
+       python tests/test_navigation.py DIFF       (robot vi sai 2 bánh)
 """
 
 import ast
 import math
 import os
 import sys
+
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8")   # In tiếng Việt kể cả khi chuyển hướng ra file trên Windows
 import time
 from pathlib import Path
 
@@ -30,6 +34,9 @@ sys.path.insert(0, str(ROOT))
 
 import numpy as np
 import config as cfg
+
+ROBOT_KIND = (sys.argv[1].upper() if len(sys.argv) > 1 else os.environ.get("ROBOT_KIND", cfg.ROBOT_KIND))
+cfg.ROBOT_KIND = "DIFF" if ROBOT_KIND == "DIFF" else "OMNI"
 from costmap import GlobalCostmap, LidarOccupancyGrid, bresenham_line
 from environment import RestaurantEnvironment
 from kinematics import (
@@ -39,9 +46,16 @@ from kinematics import (
     inverse_kinematics,
     non_holonomic_residual,
 )
+import kinematics_omni as omni
+from kinematics_omni import OmniRobot, make_robot
 from lidar import Lidar2D
 from logger import SimulationLogger
 from planners import AStarPlanner, DijkstraPlanner, GlobalLocalNavigator
+
+
+def _robot(x, y, theta=0.0):
+    """Robot theo loại đang kiểm thử; `theta` là hướng MŨI robot."""
+    return make_robot(cfg.ROBOT_KIND, x, y, theta)
 
 
 def _spawn_customers(env, n, robot_positions=None, max_steps=4000):
@@ -82,11 +96,37 @@ def test_1_kinematics_and_geometry():
     assert abs(non_holonomic_residual(dx, dy, prev_th)) < 1e-12
     assert -math.pi <= robot.theta < math.pi
 
+    # --- Omni 3 bánh: động học nghịch / thuận khớp nhau tuyệt đối
+    for cmd in [(1.0, 0.0, 0.0), (0.0, 0.8, 0.0), (0.3, -0.7, 1.2), (0.0, 0.0, 2.0)]:
+        w = omni.inverse_kinematics(*cmd)
+        back = omni.forward_kinematics(*w)
+        assert max(abs(a - b) for a, b in zip(cmd, back)) < 1e-12, (cmd, back)
+    # Đi ngang 1 m/s theo x_R: v1 = v2 = -0.5, v3 = 1 (như hình 1 của tài liệu)
+    w = omni.inverse_kinematics(1.0, 0.0, 0.0)
+    assert np.allclose(w, (-0.5, -0.5, 1.0))
+    # Công thức (3) nguyên văn của tài liệu cho 1.5 m/s -> lệch hệ số 3/2
+    assert abs(omni.forward_kinematics_document(*w)[0] - 1.5) < 1e-12
+    # Ma trận J (công thức 5) có hệ số đúng
+    J = omni.world_jacobian(0.4)
+    vx, vy = omni.body_to_world(0.3, -0.2, 0.4)
+    assert np.allclose(J @ np.array(omni.inverse_kinematics(0.3, -0.2, 0.5)), (vx, vy, 0.5))
+    # Robot omni đi được theo mọi hướng mà không cần quay (holonomic)
+    orob = OmniRobot(5.0, 5.0, theta=0.3)
+    orob.set_velocity_world(0.0, 0.6, 0.0)
+    th0 = orob.theta
+    dx, dy, dth = orob.step(1.0)
+    assert abs(dx) < 1e-12 and abs(dy - 0.6) < 1e-12 and abs(orob.theta - th0) < 1e-12
+    # Giới hạn bánh: bánh nhanh nhất <= OMNI_WHEEL_MAX_SPEED
+    orob.set_wheel_velocities(3.0, -3.0, 1.0)
+    assert max(abs(v) for v in orob.wheel_speeds) <= cfg.OMNI_WHEEL_MAX_SPEED + 1e-12
+    assert orob.circumradius < cfg.ROBOT_RADIUS
+
     lidar = Lidar2D(noise_std=0.0)
     scan_in = lidar.scan(5.0, 5.0, 0.0, np.array([[4.0, 4.0, 6.0, 6.0]]))
     assert abs(scan_in.min_range - cfg.LIDAR_MIN_RANGE) < 1e-9
     assert np.all((scan_in.angles_world >= -math.pi) & (scan_in.angles_world < math.pi))
-    return f"PASS (circumradius={robot.circumradius:.4f}m < {cfg.ROBOT_RADIUS}m, roundtrip < 1e-12, LiDAR bounds OK)"
+    return (f"PASS (omni: IK/FK roundtrip < 1e-12, (3) tài liệu lệch 1.5x, đi ngang không quay; "
+            f"vi sai: roundtrip + non-holonomic OK; bán kính {orob.circumradius:.2f}/{robot.circumradius:.4f} m < {cfg.ROBOT_RADIUS} m)")
 
 
 def test_2_sensor_isolation_ast():
@@ -120,7 +160,7 @@ def test_3_hoian_floorplan_and_global_planners():
     assert total_seats == 102, f"Expected 102 total seats, got {total_seats}"
     for vt in vip:
         assert vt.capacity == 20 and len(vt.chairs) == 20 and len(vt.seats) == 20
-    assert len(cfg.ROBOT_BAYS) == cfg.FLEET_MAX_ROBOTS == 8
+    assert len(cfg.ROBOT_BAYS) == cfg.FLEET_MAX_ROBOTS == 5
 
     # Every one of the 102 seats must be cleanly reachable by customers from Entrance
     unreachable_seats = [
@@ -135,7 +175,7 @@ def test_3_hoian_floorplan_and_global_planners():
     for tbl in env.tables:
         assert gcm.is_free(*gcm.world_to_grid(*tbl.service_point)), f"{tbl.label} service_point blocked!"
     for idx, dk in enumerate(cfg.ROBOT_BAYS, start=1):
-        assert gcm.is_free(*gcm.world_to_grid(*dk)), f"Bay K{idx} {dk} blocked!"
+        assert gcm.is_free(*gcm.world_to_grid(*dk)), f"Trạm S{idx} {dk} blocked!"
     assert gcm.is_free(*gcm.world_to_grid(*env.kitchen_pickup)), "Kitchen pickup blocked!"
 
     start = env.kitchen_pickup
@@ -155,7 +195,7 @@ def test_3_hoian_floorplan_and_global_planners():
 
     assert astar_nodes < dijk_nodes
     return (
-        f"PASS (17 tables / 102 seats, 102/102 seats routed, 17 tables + 8 bays + pickup free, "
+        f"PASS (17 tables / 102 seats, 102/102 seats routed, 17 tables + 5 bays + pickup free, "
         f"A*={astar_nodes} vs Dijkstra={dijk_nodes} nodes -> {dijk_nodes / max(1, astar_nodes):.2f}x faster)"
     )
 
@@ -221,11 +261,12 @@ def _run_nav_episode(env, robot, nav, lidar, goal, max_time_s=45.0, freeze_peds=
         if occ_grid is not None:
             occ_grid.update(robot.x, robot.y, scan.ray_endpoints, scan.hit_mask)
         min_lidar = min(min_lidar, scan.min_range)
-        prev_v, prev_w = robot.v, robot.omega
-        info = nav.compute_control(robot.pose, (robot.v, robot.omega), scan.hit_points_world, t)
-        robot.set_velocity_vw(info.v_cmd, info.omega_cmd, dt=cfg.DT)
-        max_a = max(max_a, abs(robot.v - prev_v) / cfg.DT)
-        max_dw = max(max_dw, abs(robot.omega - prev_w) / cfg.DT)
+        prev_vx, prev_vy, prev_w = robot.vel3
+        info = nav.compute_control(robot.pose, robot.vel3, scan.hit_points_world, t)
+        robot.set_velocity_world(info.vx_cmd, info.vy_cmd, info.omega_cmd, dt=cfg.DT)
+        vx_n, vy_n, w_n = robot.vel3
+        max_a = max(max_a, math.hypot(vx_n - prev_vx, vy_n - prev_vy) / cfg.DT)
+        max_dw = max(max_dw, abs(w_n - prev_w) / cfg.DT)
         robot.step(cfg.DT)
         col, reason = env.check_robot_collision(robot.x, robot.y, robot.radius)
         if col:
@@ -241,7 +282,7 @@ def _run_nav_episode(env, robot, nav, lidar, goal, max_time_s=45.0, freeze_peds=
 def test_6_edge_multizone_vip_patio_and_docks():
     env = RestaurantEnvironment(num_customers=0, num_staff=0, auto_customers=False, seed=7)
     gcm = GlobalCostmap(env.width, env.height, env.static_aabbs)
-    robot = DifferentialRobot(*cfg.DEFAULT_ROBOT_POSE)
+    robot = _robot(*cfg.DEFAULT_ROBOT_POSE)
     lidar = Lidar2D(seed=7)
     nav = GlobalLocalNavigator(gcm, algorithm="A*")
 
@@ -251,7 +292,7 @@ def test_6_edge_multizone_vip_patio_and_docks():
         ("VIP 2", env.get_table_by_label("VIP 2").service_point),
         ("Patio P1", env.get_table_by_label("P1").service_point),
         ("Patio P3", env.get_table_by_label("P3").service_point),
-        ("Bay K3", cfg.ROBOT_BAYS[2]),
+        ("Trạm S3", cfg.ROBOT_BAYS[2]),
         ("Kitchen", env.kitchen_pickup),
     ]
     total_t, worst_a, worst_dw = 0.0, 0.0, 0.0
@@ -262,13 +303,13 @@ def test_6_edge_multizone_vip_patio_and_docks():
         assert ma <= cfg.ROBOT_MAX_ACCEL + 1e-5 and mdw <= cfg.ROBOT_MAX_DYAW_RATE + 1e-5
         total_t += dur
         worst_a, worst_dw = max(worst_a, ma), max(worst_dw, mdw)
-    return f"PASS (K1->B7->VIP1->VIP2->P1->P3->K3->Pickup in {total_t:.1f}s, 0 cols, max|a|={worst_a:.2f}, max|dw|={worst_dw:.2f})"
+    return f"PASS (S1->B7->VIP1->VIP2->P1->P3->S3->Pickup in {total_t:.1f}s, 0 cols, max|a|={worst_a:.2f}, max|dw|={worst_dw:.2f})"
 
 
 def test_7_edge_head_on_pedestrian():
     env = RestaurantEnvironment(num_customers=0, num_staff=0, auto_customers=False, seed=11)
     gcm = GlobalCostmap(env.width, env.height, env.static_aabbs)
-    robot = DifferentialRobot(4.20, 5.40, theta=math.pi / 2.0)
+    robot = _robot(4.20, 5.40, theta=math.pi / 2.0)
     lidar = Lidar2D(seed=11)
     nav = GlobalLocalNavigator(gcm, algorithm="A*")
 
@@ -283,7 +324,7 @@ def test_7_edge_head_on_pedestrian():
 def test_8_edge_crossing_pedestrian():
     env = RestaurantEnvironment(num_customers=0, num_staff=0, auto_customers=False, seed=12)
     gcm = GlobalCostmap(env.width, env.height, env.static_aabbs)
-    robot = DifferentialRobot(9.65, 7.85, theta=0.0)
+    robot = _robot(9.65, 7.85, theta=0.0)
     lidar = Lidar2D(seed=12)
     nav = GlobalLocalNavigator(gcm, algorithm="Dijkstra")
 
@@ -298,7 +339,7 @@ def test_8_edge_crossing_pedestrian():
 def test_9_edge_blocked_aisle_replanning():
     env = RestaurantEnvironment(num_customers=0, num_staff=0, auto_customers=False, seed=13)
     gcm = GlobalCostmap(env.width, env.height, env.static_aabbs)
-    robot = DifferentialRobot(13.75, 7.85, theta=math.pi / 2.0)
+    robot = _robot(13.75, 7.85, theta=math.pi / 2.0)
     lidar = Lidar2D(seed=13)
     nav = GlobalLocalNavigator(gcm, algorithm="A*")
 
@@ -315,7 +356,7 @@ def test_9_edge_blocked_aisle_replanning():
 def test_10_ux_click_edge_cases():
     env = RestaurantEnvironment(num_customers=0, num_staff=0, auto_customers=False, seed=14)
     gcm = GlobalCostmap(env.width, env.height, env.static_aabbs)
-    robot = DifferentialRobot(*cfg.DEFAULT_ROBOT_POSE)
+    robot = _robot(*cfg.DEFAULT_ROBOT_POSE)
     lidar = Lidar2D(seed=14)
     nav = GlobalLocalNavigator(gcm, algorithm="A*")
 
@@ -325,12 +366,12 @@ def test_10_ux_click_edge_cases():
         assert not res.success and nav.goal is None
     t0 = time.perf_counter()
     for step in range(20):
-        nav.compute_control(robot.pose, (0.0, 0.0), np.empty((0, 2)), sim_time=(step + 1) * cfg.DT)
+        nav.compute_control(robot.pose, (0.0, 0.0, 0.0), np.empty((0, 2)), sim_time=(step + 1) * cfg.DT)
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     assert elapsed_ms < 20.0
 
     # Wall click near South Entrance snaps to valid free cell and reaches with 0 replans
-    robot.reset(13.20, 3.00, theta=-math.pi / 2.0)
+    robot.reset(13.20, 3.00, theta=-math.pi / 2.0 - robot.FRONT_OFFSET)
     ok, dur, sc, _, _, rep, _, _ = _run_nav_episode(env, robot, nav, lidar, (13.20, 0.05), max_time_s=12.0)
     assert ok and sc == 0 and rep == 0
     return f"PASS (Kitchen interior cleared: 20 ticks={elapsed_ms:.2f}ms; wall click snapped & reached in {dur:.1f}s)"
@@ -338,7 +379,7 @@ def test_10_ux_click_edge_cases():
 
 def test_11_busy_stress_and_fps():
     env = RestaurantEnvironment(num_customers=0, num_staff=2, auto_customers=False, seed=99)
-    robot = DifferentialRobot(*cfg.DEFAULT_ROBOT_POSE)
+    robot = _robot(*cfg.DEFAULT_ROBOT_POSE)
     assert _spawn_customers(env, 10, robot_positions=[robot.position]) == 10
 
     gcm = GlobalCostmap(env.width, env.height, env.static_aabbs)
@@ -362,8 +403,8 @@ def test_11_busy_stress_and_fps():
             env.step_pedestrians(cfg.DT, robot_circles=[(robot.x, robot.y, robot.radius)])
             scan = lidar.scan(robot.x, robot.y, robot.theta, env.static_aabbs, env.get_dynamic_circles())
             occ.update(robot.x, robot.y, scan.ray_endpoints, scan.hit_mask)
-            info = nav.compute_control(robot.pose, (robot.v, robot.omega), scan.hit_points_world, t)
-            robot.set_velocity_vw(info.v_cmd, info.omega_cmd, dt=cfg.DT)
+            info = nav.compute_control(robot.pose, robot.vel3, scan.hit_points_world, t)
+            robot.set_velocity_world(info.vx_cmd, info.vy_cmd, info.omega_cmd, dt=cfg.DT)
             robot.step(cfg.DT)
             col, reason = env.check_robot_collision(robot.x, robot.y, robot.radius)
             if col:
@@ -410,7 +451,7 @@ def test_12_solid_furniture_and_vip_patio_corners():
     ]
     total_t = 0.0
     for name, start_pose, target in legs:
-        robot = DifferentialRobot(*start_pose)
+        robot = _robot(*start_pose)
         nav.reset()
         ok, dur, sc, _, _, _, ma, mdw = _run_nav_episode(env, robot, nav, lidar, target, max_time_s=35.0)
         assert ok, f"Failed reaching corner {name} {target}; pos={robot.position}"
@@ -423,7 +464,7 @@ def test_12_solid_furniture_and_vip_patio_corners():
 def test_13_crowded_human_yield_and_zero_passthrough():
     # Part A: Parked robot in busy corridor with 20 customers + 2 staff -> humans yield/stop, 0 pass-through!
     env = RestaurantEnvironment(num_customers=0, num_staff=2, auto_customers=False, seed=77, initial_robot_positions=[(13.75, 7.85)])
-    parked = DifferentialRobot(13.75, 7.85, theta=0.0)
+    parked = _robot(13.75, 7.85, theta=0.0)
     spawned_extra = _spawn_customers(env, cfg.PEOPLE_MAX_CUSTOMERS, robot_positions=[parked.position])
     assert spawned_extra >= 10, f"Expected crowded spawn, got {spawned_extra}"
 
@@ -436,7 +477,7 @@ def test_13_crowded_human_yield_and_zero_passthrough():
     assert parked_cols == 0, f"Humans walked through parked robot ({parked_cols} ticks)!"
 
     # Part B: Active robot navigating through crowded restaurant (18+ customers + 2 staff) with cooperative yield
-    robot = DifferentialRobot(*cfg.DEFAULT_ROBOT_POSE)
+    robot = _robot(*cfg.DEFAULT_ROBOT_POSE)
     gcm = GlobalCostmap(env.width, env.height, env.static_aabbs)
     lidar = Lidar2D(seed=77)
     nav = GlobalLocalNavigator(gcm, algorithm="A*")
@@ -449,8 +490,8 @@ def test_13_crowded_human_yield_and_zero_passthrough():
             t += cfg.DT
             env.step_pedestrians(cfg.DT, robot_circles=[(robot.x, robot.y, robot.radius)])
             scan = lidar.scan(robot.x, robot.y, robot.theta, env.static_aabbs, env.get_dynamic_circles())
-            info = nav.compute_control(robot.pose, (robot.v, robot.omega), scan.hit_points_world, t)
-            robot.set_velocity_vw(info.v_cmd, info.omega_cmd, dt=cfg.DT)
+            info = nav.compute_control(robot.pose, robot.vel3, scan.hit_points_world, t)
+            robot.set_velocity_world(info.vx_cmd, info.vy_cmd, info.omega_cmd, dt=cfg.DT)
             robot.step(cfg.DT)
             col, reason = env.check_robot_collision(robot.x, robot.y, robot.radius)
             if col:
@@ -470,7 +511,7 @@ if __name__ == "__main__":
     tests = [
         ("1. Kinematics, Geometry & LiDAR Bounds", test_1_kinematics_and_geometry),
         ("2. Sensor Isolation AST Audit", test_2_sensor_isolation_ast),
-        ("3. Floorplan (17 tables / 102 seats / 8 kitchen bays) & A*/Dijkstra", test_3_hoian_floorplan_and_global_planners),
+        ("3. Floorplan (17 tables / 102 seats / 5 charging bays) & A*/Dijkstra", test_3_hoian_floorplan_and_global_planners),
         ("4. Real-Time LiDAR Occupancy Grid (Log-Odds + Bresenham)", test_4_lidar_occupancy_grid_math),
         ("5. Customer Lifecycle (enter -> sit -> call robot -> leave)", test_5_seated_customer_lifecycle),
         ("6. Edge Case: Multi-Zone, VIP 1/2, Patio P1/P3, Docks & Accel Bounds", test_6_edge_multizone_vip_patio_and_docks),
@@ -482,6 +523,7 @@ if __name__ == "__main__":
         ("12. Solid Bar Stools, Reception Benches & VIP/Patio Corners", test_12_solid_furniture_and_vip_patio_corners),
         ("13. Crowded Rush: Priority Human-Yield & Zero Pass-Through", test_13_crowded_human_yield_and_zero_passthrough),
     ]
+    print(f"Loại robot: {cfg.ROBOT_KIND_TEXT[cfg.ROBOT_KIND]}\n")
     failed = 0
     for name, fn in tests:
         try:

@@ -1,5 +1,5 @@
 """
-kinematics.py — 2D Differential Drive Robot Kinematics & Energy Model.
+kinematics.py — Động học robot vi sai 2 bánh (tuỳ chọn thứ hai; mặc định là omni, xem kinematics_omni.py).
 
 Strictly follows the HCMUTE Mobile Robotics course conventions
 (`Kinematics of 2D differential Robot.pdf`, `Robot.py` in BTH1–BTH5):
@@ -104,9 +104,50 @@ class DifferentialRobot:
     trail: List[Tuple[float, float]] = field(default_factory=list)
     max_trail_len: int = cfg.ROBOT_TRAIL_MAX_LEN
 
+    KIND = "DIFF"
+    FRONT_OFFSET = 0.0      # mũi robot trùng trục x_R
+
     def __post_init__(self) -> None:
         self.theta = normalize_angle(self.theta)
         self.trail.append((self.x, self.y))
+
+    # --- Giao diện chung với OmniRobot ---------------------------------
+    @property
+    def vel_world(self) -> Tuple[float, float]:
+        return (self.v * math.cos(self.theta), self.v * math.sin(self.theta))
+
+    @property
+    def vel3(self) -> Tuple[float, float, float]:
+        """(v_x, v_y, ω) trong hệ thế giới."""
+        vx, vy = self.vel_world
+        return (vx, vy, self.omega)
+
+    @property
+    def front_angle(self) -> float:
+        return self.theta
+
+    @property
+    def heading(self) -> float:
+        return self.theta
+
+    @property
+    def wheel_speeds(self) -> Tuple[float, ...]:
+        return (self.v_l, self.v_r)
+
+    def save_velocity_state(self) -> tuple:
+        return (self.v_l, self.v_r, self.v, self.omega)
+
+    def restore_velocity_state(self, st: tuple) -> None:
+        self.v_l, self.v_r, self.v, self.omega = st
+
+    def set_velocity_world(self, vx: float, vy: float, omega: float, dt: Optional[float] = None) -> None:
+        """Robot vi sai chỉ đi được theo hướng mũi: lấy hình chiếu của (v_x, v_y) lên hướng θ."""
+        v = vx * math.cos(self.theta) + vy * math.sin(self.theta)
+        self.set_velocity_vw(v, omega, dt=dt)
+
+    def set_velocity_body(self, v_fwd: float, v_left: float, omega: float, dt: Optional[float] = None) -> None:
+        """Lái tay: tiến/lùi + quay (không đi ngang được)."""
+        self.set_velocity_vw(v_fwd, omega, dt=dt)
 
     @property
     def pose(self) -> Tuple[float, float, float]:

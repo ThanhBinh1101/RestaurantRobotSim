@@ -8,16 +8,22 @@ tests/test_requirements.py — Kiểm thử theo từng yêu cầu của đồ �
   R7  Đổi A* <-> Dijkstra cho cả đội khi đang chạy
   R9  Bàn gọi robot: không tạo lượt gọi trùng khi bàn đang chờ
   R10 Lưu trữ SQLite + nạp lại bàn chưa phục vụ; lập lịch VIP trước rồi FIFO; trả bàn về hàng chờ khi robot bỏ dở
+  Loại robot: omni 3 bánh (mặc định) <-> vi sai 2 bánh, đổi khi đang chạy
+  Định vị: odometry có nhiễu + MCL giữ sai số nhỏ, odometry đơn thuần thì trôi
   Pin yếu -> tự về ô đỗ sạc
   Giao diện vẽ được với mọi lớp hiển thị
   Chạy tổng hợp: 4 robot + khách tự vào trong 150 s, không va chạm
 
-Chạy:  python tests/test_requirements.py
+Chạy:  python tests/test_requirements.py          (robot omni 3 bánh — mặc định)
+       python tests/test_requirements.py DIFF     (robot vi sai 2 bánh)
 """
 
 import math
 import os
 import sys
+
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8")   # In tiếng Việt kể cả khi chuyển hướng ra file trên Windows
 import tempfile
 import time
 from pathlib import Path
@@ -27,6 +33,10 @@ sys.path.insert(0, str(ROOT))
 os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
 
 import config as cfg
+
+_kind = (sys.argv[1].upper() if len(sys.argv) > 1 else os.environ.get("ROBOT_KIND", cfg.ROBOT_KIND))
+cfg.ROBOT_KIND = "DIFF" if _kind == "DIFF" else "OMNI"
+
 from costmap import GlobalCostmap
 from dispatcher import OrderDispatcher
 from environment import RestaurantEnvironment
@@ -43,7 +53,7 @@ def make_world(n_robots=2, staff=0, customers=False, db=None):
     return env, fleet, book, OrderDispatcher(env, fleet, book)
 
 
-def run(fleet, disp, t, seconds, manual_cmd=(0.0, 0.0), until=None):
+def run(fleet, disp, t, seconds, manual_cmd=(0.0, 0.0, 0.0), until=None):
     for _ in range(int(seconds / cfg.DT)):
         t += cfg.DT
         fleet.step(cfg.DT, t, manual_cmd=manual_cmd)
@@ -118,23 +128,35 @@ def test_r5_manual_mode():
     manual.set_mode("MANUAL")
     x0, y0 = manual.robot.position
     # Robot 2 đứng ở hàng trên, quay mặt về phía nam -> tiến 2 s
-    t = run(fleet, disp, 0.0, 2.0, manual_cmd=(cfg.MANUAL_V_SPEED, 0.0))
+    t = run(fleet, disp, 0.0, 2.0, manual_cmd=(cfg.MANUAL_V_SPEED, 0.0, 0.0))
     moved = math.hypot(manual.robot.x - x0, manual.robot.y - y0)
     assert moved > 0.8, f"Robot lái tay không di chuyển ({moved:.2f} m)"
+    extra = ""
+    if manual.robot.KIND == "OMNI":
+        # Omni: đi ngang sang trái 1 s mà hướng mũi không đổi
+        f0 = manual.robot.front_angle
+        x1, y1 = manual.robot.position
+        t = run(fleet, disp, t, 1.0, manual_cmd=(0.0, cfg.MANUAL_STRAFE_SPEED, 0.0))
+        side = math.hypot(manual.robot.x - x1, manual.robot.y - y1)
+        assert side > 0.3, f"Omni không đi ngang được ({side:.2f} m)"
+        assert abs(manual.robot.front_angle - f0) < 1e-6, "Đi ngang mà robot lại quay"
+        extra = f", đi ngang {side:.2f} m không quay"
     # Lái thẳng vào tường phía nam khu tập kết 10 s: không được xuyên tường
-    t = run(fleet, disp, t, 10.0, manual_cmd=(cfg.MANUAL_V_SPEED, 0.0))
+    t = run(fleet, disp, t, 10.0, manual_cmd=(cfg.MANUAL_V_SPEED, 0.0, 0.0))
     col, _ = env.check_robot_collision(manual.robot.x, manual.robot.y, manual.robot.radius, include_pedestrians=False)
     assert not col, "Robot lái tay xuyên vào tường"
     other = fleet.agents[0]
     assert other.mode == "AUTO" and other.state != "IDLE", "Robot còn lại phải tự động nhận việc"
     assert manual.active_call_id is None
-    return f"PASS (lái tay đi {moved:.2f} m, chặn ở tường; {other.name} vẫn tự động: {other.state})"
+    return f"PASS (lái tay đi {moved:.2f} m{extra}, chặn ở tường; {other.name} vẫn tự động: {other.state})"
 
 
 def test_r7_toggle_algorithm():
     env, fleet, book, disp = make_world(n_robots=2)
     disp.call_table(env.get_table_by_label("P1"), 0.0)
-    t = run(fleet, disp, 0.0, 3.0)
+    # Đổi thuật toán khi robot đang trên đường mang món tới bàn
+    t = run(fleet, disp, 0.0, 30.0, until=lambda: any(a.state == "DELIVERING" for a in fleet.agents))
+    t = run(fleet, disp, t, 1.0)
     assert fleet.toggle_algorithm(t) == "Dijkstra"
     assert all(a.navigator.algorithm == "Dijkstra" for a in fleet.agents)
     busy = [a for a in fleet.agents if a.navigator.current_plan is not None and a.navigator.goal is not None]
@@ -234,13 +256,55 @@ def test_ui_render_all_layers():
         ui.render(fleet, disp, t, 60.0)
     fps = 30 / (time.perf_counter() - t0)
     keys = {b.key for b in ui.buttons}
-    for k in ("algo", "mode", "home", "add_robot", "rem_robot", "customers", "pause", "layer_lidar", "select_0"):
+    for k in ("algo", "kind", "mode", "home", "add_robot", "rem_robot", "customers", "pause", "layer_lidar", "layer_loc", "select_0"):
         assert k in keys, f"Thiếu nút {k}"
     assert ui.screen_to_world(0, cfg.MAP_PIXEL_H - 1) is not None
     assert ui.screen_to_world(cfg.MAP_PIXEL_W + 5, 10) is None
     ui.quit()
     assert fps >= 20.0, f"Vẽ quá chậm: {fps:.1f} FPS"
     return f"PASS (vẽ đủ mọi lớp + trợ giúp, {len(keys)} nút, {fps:.0f} FPS khi bật mọi lớp)"
+
+
+def test_robot_kind_toggle():
+    env, fleet, book, disp = make_world(n_robots=2)
+    start_kind = fleet.robot_kind
+    disp.call_table(env.get_table_by_label("B6"), 0.0)
+    agent = fleet.agents[0]
+    t = run(fleet, disp, 0.0, 60.0, until=lambda: agent.state == "DELIVERING")
+    assert agent.state == "DELIVERING", agent.state
+    xy0, f0 = agent.robot.position, agent.robot.front_angle
+    kind = fleet.toggle_robot_kind()
+    assert kind != start_kind and all(a.robot.KIND == kind and a.navigator.robot_kind == kind for a in fleet.agents)
+    assert math.hypot(agent.robot.x - xy0[0], agent.robot.y - xy0[1]) < 1e-9
+    assert abs(math.remainder(agent.robot.front_angle - f0, 2 * math.pi)) < 1e-9
+    t = run(fleet, disp, t, 90.0, until=lambda: agent.state in ("RETURNING", "IDLE"))
+    assert agent.deliveries_completed == 1, f"Đổi loại robot giữa chừng thì không giao xong ({agent.state})"
+    assert fleet.total_collisions() == 0
+    names = " -> ".join(cfg.ROBOT_KIND_TEXT[k] for k in (start_kind, kind))
+    return f"PASS ({names} khi đang mang món, vẫn giao xong B6 lúc {t:.1f}s, 0 va chạm)"
+
+
+def test_localization_mcl():
+    env, fleet, book, disp = make_world(n_robots=3, staff=2, customers=True)
+    for lbl in ("VIP 1", "P2", "B3"):
+        disp.call_table(env.get_table_by_label(lbl), 0.0)
+    errs, odoms, t = [], [], 0.0
+    for _ in range(int(80.0 / cfg.DT)):
+        t += cfg.DT
+        fleet.step(cfg.DT, t)
+        disp.step(cfg.DT, t)
+        for a in fleet.agents:
+            errs.append(a.localizer.err_est)
+            odoms.append(a.localizer.err_odom)
+    mean_e = sum(errs) / len(errs)
+    max_e = max(errs)
+    max_o = max(odoms)
+    assert mean_e < 0.06, f"MCL sai trung bình {mean_e * 100:.1f} cm"
+    assert max_e < 0.25, f"MCL sai lớn nhất {max_e * 100:.1f} cm"
+    assert max_o > 4 * max_e, "Odometry đơn thuần phải trôi nhiều hơn MCL"
+    assert fleet.total_collisions() == 0
+    return (f"PASS (80s, 3 robot: MCL sai TB {mean_e * 100:.1f} cm / max {max_e * 100:.1f} cm; "
+            f"chỉ odometry trôi tới {max_o * 100:.0f} cm)")
 
 
 def test_end_to_end_busy_restaurant():
@@ -265,10 +329,13 @@ if __name__ == "__main__":
         ("R9  Bàn gọi robot", test_r9_table_call_dedup),
         ("R10 Lưu trữ SQLite + lập lịch", test_r10_storage_and_schedule),
         ("R10 Bớt robot đang phục vụ -> giao lại", test_remove_robot_requeues),
+        ("Đổi loại robot omni <-> vi sai", test_robot_kind_toggle),
+        ("Định vị odometry + MCL", test_localization_mcl),
         ("Pin yếu -> về ô đỗ sạc", test_low_battery_returns_to_bay),
         ("Giao diện vẽ mọi lớp", test_ui_render_all_layers),
         ("Tổng hợp: nhà hàng đông khách 150 s", test_end_to_end_busy_restaurant),
     ]
+    print(f"Loại robot: {cfg.ROBOT_KIND_TEXT[cfg.ROBOT_KIND]}\n")
     failed = 0
     for name, fn in tests:
         try:

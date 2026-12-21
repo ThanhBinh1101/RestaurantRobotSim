@@ -2,7 +2,7 @@
 robot_agent.py — Một robot phục vụ (R1..R8).
 
 Mỗi robot có riêng:
-  - Mô hình động học vi sai 2 bánh + pin (`DifferentialRobot`)
+  - Mô hình động học: omni 3 bánh (`OmniRobot`, mặc định) hoặc vi sai 2 bánh (`DifferentialRobot`) + pin
   - LiDAR 2D 360° (`Lidar2D`)
   - Bộ điều hướng: A*/Dijkstra (toàn cục) + Lookahead + DWA (cục bộ) + lập lại đường khi kẹt
   - Ô đỗ riêng ở KHU TẬP KẾT cạnh nhà bếp (K1..K8): chờ việc và sạc pin tại đây
@@ -21,8 +21,10 @@ import math
 
 import config as cfg
 from costmap import GlobalCostmap
-from kinematics import DifferentialRobot
+from kinematics import normalize_angle
+from kinematics_omni import make_robot
 from lidar import Lidar2D, LidarScan
+from localization import MCLLocalizer
 from logger import SimulationLogger
 from planners import GlobalLocalNavigator, GlobalPlanResult
 
@@ -49,21 +51,25 @@ class RobotAgent:
         global_costmap: GlobalCostmap,
         algorithm: str = "A*",
         lidar_seed: int = cfg.DEFAULT_LIDAR_SEED,
+        robot_kind: str = cfg.ROBOT_KIND,
     ) -> None:
         self.robot_id = int(robot_id)
         self.name = f"R{self.robot_id}"
         self.bay_idx = int(bay_idx)
-        self.home_label = f"K{self.bay_idx + 1}"
+        self.home_label = f"S{self.bay_idx + 1}"
         self.home_xy: Tuple[float, float] = cfg.ROBOT_BAYS[self.bay_idx]
-        self.start_pose = cfg.FLEET_START_POSES[self.bay_idx]
+        self.start_front = cfg.FLEET_START_POSES[self.bay_idx]   # (x, y, hướng mũi robot)
         self.color_rgb = color_rgb
 
-        self.robot = DifferentialRobot(*self.start_pose)
+        self.robot_kind = robot_kind
+        self.robot = make_robot(robot_kind, *self.start_front)
         self.robot.is_charging = True
         self.lidar = Lidar2D(seed=lidar_seed)
-        self.navigator = GlobalLocalNavigator(global_costmap, algorithm=algorithm)
+        self.navigator = GlobalLocalNavigator(global_costmap, algorithm=algorithm, robot_kind=robot_kind)
         self.logger = SimulationLogger()
         self.last_scan: Optional[LidarScan] = None
+        # Gắn bởi FleetManager. None -> robot dùng vị trí thật (không mô phỏng định vị)
+        self.localizer: Optional[MCLLocalizer] = None
 
         self.mode: str = "AUTO"
         self.state: str = "IDLE"
@@ -91,8 +97,41 @@ class RobotAgent:
     def state_text(self) -> str:
         return STATE_TEXT.get(self.state, self.state)
 
+    @property
+    def start_pose(self) -> Tuple[float, float, float]:
+        """Tư thế ở ô đỗ theo quy ước θ của loại robot hiện tại."""
+        x, y, front = self.start_front
+        return (x, y, normalize_angle(front - self.robot.FRONT_OFFSET))
+
+    def set_robot_kind(self, kind: str) -> None:
+        """Đổi loại robot tại chỗ: giữ vị trí, hướng mũi, pin, việc đang làm."""
+        if kind == self.robot_kind:
+            return
+        old = self.robot
+        new = make_robot(kind, old.x, old.y, old.front_angle)
+        new.battery_pct = old.battery_pct
+        new.carrying_food = old.carrying_food
+        new.is_charging = old.is_charging
+        new.trail = list(old.trail)
+        self.robot = new
+        self.robot_kind = kind
+        self.navigator.set_robot_kind(kind)
+        if self.localizer is not None:
+            self.localizer.reset(new.pose)
+
+    @property
+    def est_pose(self) -> Tuple[float, float, float]:
+        """Tư thế robot TỰ ước lượng (odometry + MCL). Bộ điều hướng chỉ dùng giá trị này."""
+        return self.localizer.pose if self.localizer is not None else self.robot.pose
+
+    @property
+    def est_position(self) -> Tuple[float, float]:
+        p = self.est_pose
+        return (p[0], p[1])
+
     def is_at_home(self) -> bool:
-        return math.hypot(self.robot.x - self.home_xy[0], self.robot.y - self.home_xy[1]) <= cfg.DOCK_ARRIVAL_DIST
+        x, y = self.est_position
+        return math.hypot(x - self.home_xy[0], y - self.home_xy[1]) <= cfg.DOCK_ARRIVAL_DIST
 
     def get_priority(self) -> int:
         """Độ ưu tiên khi hai robot gặp nhau (số lớn được đi trước)."""
@@ -156,7 +195,7 @@ class RobotAgent:
         return self.mode
 
     def _plan_to(self, goal_xy: Tuple[float, float], sim_time: float) -> GlobalPlanResult:
-        res = self.navigator.set_goal(self.robot.position, goal_xy, sim_time=sim_time)
+        res = self.navigator.set_goal(self.est_position, goal_xy, sim_time=sim_time)
         if res.success:
             self.logger.start_mission(self.navigator.algorithm, sim_time, res.nodes_expanded, res.planning_time_ms)
         return res
@@ -177,7 +216,8 @@ class RobotAgent:
         self.target_table_xy = table_spec.service_point
         self.target_is_vip = bool(table_spec.is_vip)
 
-        if math.hypot(self.robot.x - pickup_xy[0], self.robot.y - pickup_xy[1]) <= cfg.PICKUP_ARRIVAL_DIST:
+        ex, ey = self.est_position
+        if math.hypot(ex - pickup_xy[0], ey - pickup_xy[1]) <= cfg.PICKUP_ARRIVAL_DIST:
             self.state = "LOADING"
             self.state_timer_s = cfg.KITCHEN_LOAD_TIME_S
             self.navigator.clear_goal()
@@ -198,7 +238,7 @@ class RobotAgent:
             return False, f"{self.name} đang lái tay"
         if self.active_call_id is not None:
             return False, f"{self.name} đang phục vụ bàn {self.target_table_label}"
-        preview = self.navigator.preview_plan(self.robot.position, goal_xy)
+        preview = self.navigator.preview_plan(self.est_position, goal_xy)
         if not preview.success:
             return False, "Không có đường tới điểm này"
         self.robot.is_charging = False
@@ -359,6 +399,8 @@ class RobotAgent:
     def reset(self) -> None:
         self.robot.reset(*self.start_pose)
         self.robot.is_charging = True
+        if self.localizer is not None:
+            self.localizer.reset(self.start_pose)
         self.navigator.reset()
         self.logger.reset()
         self.mode = "AUTO"
