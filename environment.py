@@ -1,35 +1,28 @@
 """
-environment.py — 26m x 20m Hoi An Restaurant World, Seated Customer Lifecycle,
-Continuous Walking Staff, and Truth Collision Auditing.
+environment.py — Thế giới nhà hàng 26 m x 20 m: vật cản tĩnh, bàn ghế và người di chuyển.
 
-TWO REALISTIC HUMAN ROLES:
-  1. `CUSTOMER` (spawned via `[P]` / `[+ Them khach]` or initial diners):
-     Enters from the South Entrance -> uses an internal static coarse-grid router
-     to walk naturally through doorways & aisles to a free chair at ANY of the
-     17 tables (B1-B12, Outdoor Patio P1-P3, VIP 1 or VIP 2) -> sits down facing
-     the tabletop (`SEATED`) -> places a Hoi An menu order -> later walks back
-     out via the Entrance!
-  2. `STAFF_WALKER`:
-     Continuous floor staff patrolling dining corridors as active dynamic obstacles.
+Hai loại người (chướng ngại vật động, di chuyển liên tục):
+  1. CUSTOMER (khách): vào từ cửa -> đi tới một ghế trống -> ngồi xuống -> sau vài giây
+     bấm nút GỌI ROBOT tại bàn -> ăn -> đứng dậy và đi ra cửa.
+  2. STAFF (nhân viên): đi tuần liên tục theo vòng quanh khu ăn.
 
-CRITICAL SENSOR ISOLATION CONTRACT:
-  - Planners (`planners.py`) and `costmap.py` NEVER import `environment.py` or
-    read ground-truth pedestrian coordinates. They receive ONLY noisy LiDAR hits.
+Robot KHÔNG đọc vị trí người từ đây: planner chỉ nhận điểm LiDAR (xem fleet.py).
+Người tự nhường robot ở khoảng cách rất gần và không bao giờ đi xuyên qua robot.
 """
 
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Set, Tuple
+from typing import List, Optional, Set, Tuple
 import heapq
 import math
 import numpy as np
 
 import config as cfg
 
+Circle = Tuple[float, float, float]
+
 
 @dataclass
 class Pedestrian:
-    """Human agent in the restaurant: dining CUSTOMER or continuous STAFF_WALKER."""
-
     ped_id: int
     x: float
     y: float
@@ -41,7 +34,7 @@ class Pedestrian:
     target: Tuple[float, float]
     style_idx: int
 
-    role: str = "CUSTOMER"            # "CUSTOMER" | "STAFF_WALKER"
+    role: str = "CUSTOMER"            # "CUSTOMER" | "STAFF"
     state: str = "ENTERING"           # "ENTERING" | "SEATED" | "LEAVING" | "PATROL"
     assigned_table: Optional[str] = None
     assigned_seat_id: Optional[int] = None
@@ -49,32 +42,16 @@ class Pedestrian:
     seat_approach: Optional[Tuple[float, float]] = None
     seat_facing: float = 0.0
     waypoints: List[Tuple[float, float]] = field(default_factory=list)
-    ordered_item: Optional[str] = None
-    ordered_cost_vnd: int = 0
     stay_timer_s: float = 0.0
-    ignore_robots: bool = False        # True ONLY for blind-pedestrian QA stress tests
-    in_entrance_queue: bool = False    # True while waiting behind Security Guard velvet rope
-    queue_slot_idx: int = -1           # Ordered slot index in cfg.ENTRANCE_QUEUE_SLOTS
-    group_id: int = 0                  # Shared party ID (>0 for dining customers; 0 for staff)
-    group_size: int = 1                # Number of guests in this dining party (all share 1 table!)
-    group_member_idx: int = 0          # Order within party (0 = party leader)
-    ordered_item_code: Optional[str] = None
-    stall_s: float = 0.0               # Continuous stall duration (for crowd anti-standoff dispersion)
-    table_center: Optional[Tuple[float, float]] = None  # Shared table center (for group peel-off)
-    patrol_idx: int = -1               # Current loop node index for STAFF_WALKER perimeter patrol
-    patrol_dir: int = 1                # +1 clockwise, -1 counter-clockwise
-    following_group: bool = False      # True while follower is tracking group predecessor in single-file
-    exit_target: Optional[Tuple[float, float]] = None  # Chosen dedicated exit door threshold (m)
+    call_timer_s: float = -1.0        # > 0: đếm ngược tới lúc bấm gọi robot
+    ignore_robots: bool = False       # Chỉ dùng cho người "mù" trong bài kiểm thử
+    stall_s: float = 0.0
+    patrol_idx: int = -1
+    patrol_dir: int = 1
 
 
 class _HumanAisleRouter:
-    """
-    Corridor-centered 8-connected A* router for walking humans (customers & floor staff):
-      - Soft furniture/wall buffer penalty (+0.35 / +0.10) guides humans smoothly along wide aisle
-        centerlines instead of scraping chair corners or zig-zagging.
-      - Precomputed `queue_blocked` mask enforces the 1-way Entrance Queue velvet-rope barrier so
-        LEAVING customers and STAFF_WALKERs cleanly use the dedicated East Exit Lane.
-    """
+    """A* 8 hướng cho người đi bộ, ưu tiên đi giữa lối đi (phạt nhẹ ô sát bàn ghế/tường)."""
 
     _DIRS_8: Tuple[Tuple[int, int, float], ...] = (
         (-1, 0, 1.0), (1, 0, 1.0), (0, -1, 1.0), (0, 1, 1.0),
@@ -95,12 +72,6 @@ class _HumanAisleRouter:
             dy = gy - np.clip(gy, ymin, ymax)
             self.blocked |= (dx * dx + dy * dy) <= pad2
 
-        # Queue no-entry mask for LEAVING & PATROL (with 0.30m corner margin -> routes cleanly down East Exit Lane x~14.5!)
-        qx0, qy0, qx1, qy1 = cfg.ENTRANCE_QUEUE_NO_ENTRY_RECT
-        q_mask = (gx >= qx0 - 0.10) & (gx <= qx1 + 0.30) & (gy >= qy0) & (gy <= qy1 + 0.25)
-        self.queue_blocked = self.blocked | q_mask
-
-        # Soft corridor-centering traversal cost (>= 1.0 -> admissible A* heuristic!)
         def _dilate1(g: np.ndarray) -> np.ndarray:
             out = g.copy()
             out[1:, :] |= g[:-1, :]
@@ -115,7 +86,6 @@ class _HumanAisleRouter:
         cost[r1] = 1.0 + cfg.HUMAN_ROUTER_WALL_PENALTY_1
         cost[r2] = 1.0 + cfg.HUMAN_ROUTER_WALL_PENALTY_2
         self._blocked_flat: List[bool] = self.blocked.ravel().tolist()
-        self._queue_blocked_flat: List[bool] = self.queue_blocked.ravel().tolist()
         self._cost_flat: List[float] = cost.ravel().tolist()
 
     def _w2g(self, x: float, y: float) -> Tuple[int, int]:
@@ -126,38 +96,34 @@ class _HumanAisleRouter:
     def _g2w(self, r: int, c: int) -> Tuple[float, float]:
         return (c + 0.5) * self.res, (r + 0.5) * self.res
 
-    def _nearest_free(self, r: int, c: int, grid: Optional[np.ndarray] = None) -> Tuple[int, int]:
-        blk = self.blocked if grid is None else grid
-        if not blk[r, c]:
+    def _nearest_free(self, r: int, c: int) -> Tuple[int, int]:
+        if not self.blocked[r, c]:
             return r, c
         for rad in range(1, 10):
             for dr in range(-rad, rad + 1):
                 for dc in range(-rad, rad + 1):
                     nr, nc = r + dr, c + dc
-                    if 0 <= nr < self.rows and 0 <= nc < self.cols and not blk[nr, nc]:
+                    if 0 <= nr < self.rows and 0 <= nc < self.cols and not self.blocked[nr, nc]:
                         return nr, nc
         return r, c
 
     def nearest_free_world(self, xy: Tuple[float, float]) -> Tuple[float, float]:
-        r, c = self._nearest_free(*self._w2g(*xy))
-        return self._g2w(r, c)
+        return self._g2w(*self._nearest_free(*self._w2g(*xy)))
 
     def route(
         self,
         start_xy: Tuple[float, float],
         goal_xy: Tuple[float, float],
-        avoid_circles: Optional[List[Tuple[float, float, float]]] = None,
-        avoid_queue_zone: bool = False,
+        avoid_circles: Optional[List[Circle]] = None,
     ) -> List[Tuple[float, float]]:
-        base_grid = self.queue_blocked if avoid_queue_zone else self.blocked
-        sr, sc = self._nearest_free(*self._w2g(*start_xy), grid=base_grid)
-        gr, gc = self._nearest_free(*self._w2g(*goal_xy), grid=base_grid)
+        sr, sc = self._nearest_free(*self._w2g(*start_xy))
+        gr, gc = self._nearest_free(*self._w2g(*goal_xy))
         if (sr, sc) == (gr, gc):
             return [goal_xy]
 
         rows, cols = self.rows, self.cols
         if avoid_circles:
-            extra_blk = base_grid.copy()
+            extra = self.blocked.copy()
             for ax, ay, ar in avoid_circles:
                 if math.hypot(ax - start_xy[0], ay - start_xy[1]) <= ar + 0.15:
                     continue
@@ -167,38 +133,30 @@ class _HumanAisleRouter:
                 c1 = min(cols - 1, int(math.ceil((ax + ar) / self.res)))
                 r0 = max(0, int(math.floor((ay - ar) / self.res)))
                 r1 = min(rows - 1, int(math.ceil((ay + ar) / self.res)))
-                ar2 = ar * ar
                 for rr in range(r0, r1 + 1):
                     wy = (rr + 0.5) * self.res
                     for cc in range(c0, c1 + 1):
                         wx = (cc + 0.5) * self.res
-                        if (wx - ax) ** 2 + (wy - ay) ** 2 <= ar2:
-                            extra_blk[rr, cc] = True
-            extra_blk[sr, sc] = False
-            extra_blk[gr, gc] = False
-            blocked_flat = extra_blk.ravel().tolist()
+                        if (wx - ax) ** 2 + (wy - ay) ** 2 <= ar * ar:
+                            extra[rr, cc] = True
+            extra[sr, sc] = False
+            extra[gr, gc] = False
+            blocked_flat = extra.ravel().tolist()
         else:
-            blocked_flat = self._queue_blocked_flat if avoid_queue_zone else self._blocked_flat
+            blocked_flat = self._blocked_flat
 
         cost_flat = self._cost_flat
         size = rows * cols
-        inf = float("inf")
-        g_score = [inf] * size
+        g_score = [float("inf")] * size
         parent = [-1] * size
         closed = bytearray(size)
-
         start_idx = sr * cols + sc
         goal_idx = gr * cols + gc
         g_score[start_idx] = 0.0
-        hypot = math.hypot
-        heappush = heapq.heappush
-        heappop = heapq.heappop
-        dirs = self._DIRS_8
-        open_heap: List[Tuple[float, float, int]] = [(hypot(gr - sr, gc - sc), 0.0, start_idx)]
+        open_heap: List[Tuple[float, float, int]] = [(math.hypot(gr - sr, gc - sc), 0.0, start_idx)]
         found = False
-
         while open_heap:
-            _, cur_g, idx = heappop(open_heap)
+            _, cur_g, idx = heapq.heappop(open_heap)
             if closed[idx]:
                 continue
             closed[idx] = 1
@@ -207,9 +165,8 @@ class _HumanAisleRouter:
                 break
             r = idx // cols
             c = idx - r * cols
-            for dr, dc, step_c in dirs:
-                nr = r + dr
-                nc = c + dc
+            for dr, dc, step_c in self._DIRS_8:
+                nr, nc = r + dr, c + dc
                 if nr < 0 or nr >= rows or nc < 0 or nc >= cols:
                     continue
                 nidx = nr * cols + nc
@@ -221,13 +178,11 @@ class _HumanAisleRouter:
                 if ng < g_score[nidx]:
                     g_score[nidx] = ng
                     parent[nidx] = idx
-                    heappush(open_heap, (ng + hypot(gr - nr, gc - nc), ng, nidx))
+                    heapq.heappush(open_heap, (ng + math.hypot(gr - nr, gc - nc), ng, nidx))
 
         if not found:
             if avoid_circles:
-                return self.route(start_xy, goal_xy, avoid_circles=None, avoid_queue_zone=avoid_queue_zone)
-            if avoid_queue_zone:
-                return self.route(start_xy, goal_xy, avoid_circles=None, avoid_queue_zone=False)
+                return self.route(start_xy, goal_xy, avoid_circles=None)
             return [goal_xy]
 
         cells: List[Tuple[int, int]] = []
@@ -236,22 +191,21 @@ class _HumanAisleRouter:
             cells.append((cur // cols, cur % cols))
             cur = parent[cur]
         cells.reverse()
-
-        # Subsample every 4th cell (~0.8 m) for smooth aisle-centered walking waypoints
-        pts = [self._g2w(r, c) for r, c in cells[1::4]]
+        pts = [self._g2w(r, c) for r, c in cells[1::4]]   # ~0.8 m một điểm
         pts.append(goal_xy)
         return pts
 
 
 class RestaurantEnvironment:
-    """Holds all Hoi An restaurant obstacles, zones, 17 tables (102 seats), and people."""
+    """Vật cản tĩnh, 17 bàn (102 ghế) và người di chuyển trong nhà hàng."""
 
     def __init__(
         self,
-        num_initial_customers: int = cfg.STAGE1_INITIAL_CUSTOMERS,
-        num_initial_walkers: int = cfg.STAGE1_INITIAL_WALKERS,
+        num_staff: int = cfg.PEOPLE_STAFF_COUNT,
+        num_customers: int = 0,
         seed: Optional[int] = cfg.DEFAULT_ENV_SEED,
         initial_robot_positions: Optional[List[Tuple[float, float]]] = None,
+        auto_customers: bool = True,
     ) -> None:
         self.width = cfg.MAP_WIDTH
         self.height = cfg.MAP_HEIGHT
@@ -259,19 +213,16 @@ class RestaurantEnvironment:
 
         self.walls: List[cfg.RectSpec] = cfg.build_static_walls()
         self.tables: List[cfg.TableSpec] = cfg.build_restaurant_tables()
-        self.charging_docks = list(cfg.CHARGING_DOCKS)
         self.kitchen_pickup = cfg.KITCHEN_PICKUP_POINT
-        self.entrance_pos = cfg.ENTRANCE_POS
 
-        # Collect ALL solid static obstacle rectangles:
-        # walls + counters + bar + bar stools + reception desk/benches + potted plants + tables + chairs
+        # Mọi vật cản tĩnh: tường, quầy, ghế bar, ghế chờ, chậu cây, mặt bàn, ghế
         self.static_rects: List[cfg.RectSpec] = list(self.walls)
         sr = cfg.BAR_STOOL_RADIUS
         for sx, sy in cfg.BAR_STOOL_POSITIONS:
-            self.static_rects.append(cfg.RectSpec(sx - sr, sy - sr, 2.0 * sr, 2.0 * sr, "bar_stool"))
+            self.static_rects.append(cfg.RectSpec(sx - sr, sy - sr, 2.0 * sr, 2.0 * sr, "stool"))
         for bx, by, bw, bh in cfg.RECEPTION_BENCHES:
             self.static_rects.append(cfg.RectSpec(bx, by, bw, bh, "bench"))
-        for px, py, pr, _ in cfg.DECOR_PLANTS:
+        for px, py, pr in cfg.DECOR_PLANTS:
             self.static_rects.append(cfg.RectSpec(px - pr, py - pr, 2.0 * pr, 2.0 * pr, "plant"))
         for tbl in self.tables:
             tw, th = tbl.size
@@ -280,556 +231,234 @@ class RestaurantEnvironment:
             self.static_rects.extend(tbl.chairs)
 
         self.static_aabbs: np.ndarray = np.array(
-            [[r.x, r.y, r.x + r.w, r.y + r.h] for r in self.static_rects],
-            dtype=np.float64,
+            [[r.x, r.y, r.x + r.w, r.y + r.h] for r in self.static_rects], dtype=np.float64
         )
-        self._human_router = _HumanAisleRouter(self.width, self.height, self.static_aabbs)
+        self._router = _HumanAisleRouter(self.width, self.height, self.static_aabbs)
 
-        self._walk_waypoints: List[Tuple[float, float]] = list(cfg.PEDESTRIAN_WALK_WAYPOINTS)
         self.pedestrians: List[Pedestrian] = []
         self._occupied_seats: Set[Tuple[str, int]] = set()
         self._next_ped_id: int = 1
-        self._next_group_id: int = 1
-        self._group_orders_placed: Set[int] = set()
-        self.pending_customer_orders: List[Dict[str, object]] = []
-        self._drained_order_idx: int = 0
+        self._pending_calls: List[str] = []
+        self.auto_customers: bool = bool(auto_customers)
+        self._spawn_timer_s: float = 1.0
+        self._num_staff = int(num_staff)
 
-        # Entrance Security Guard ("BAO VE") metering & group-batch admission state
-        self.guard_pos: Tuple[float, float] = cfg.SECURITY_GUARD_POS
-        self.guard_cooldown_s: float = 0.0
-        self.guard_open_timer_s: float = 0.0
-        self.guard_gate_open: bool = False
-        self.guard_hold_reason: str = ""
-        self.guard_admitted_count: int = 0
-        self.guard_active_group_id: Optional[int] = None
-        self.guard_active_group_table: Optional[str] = None
-        self.user_spawn_cooldown_s: float = 0.0
+        self.reset_people(num_staff, num_customers, initial_robot_positions)
 
-        for _ in range(num_initial_walkers):
-            self.spawn_continuous_walker(robot_positions=initial_robot_positions)
-        for _ in range(num_initial_customers):
-            self.spawn_random_customer(at_entrance=True, robot_positions=initial_robot_positions)
-
+    # ------------------------------------------------------------------
+    # Truy vấn
+    # ------------------------------------------------------------------
     def get_table_by_label(self, label: str) -> cfg.TableSpec:
         for tbl in self.tables:
             if tbl.label == label:
                 return tbl
-        raise KeyError(f"Unknown table label: {label}")
+        raise KeyError(f"Không có bàn: {label}")
+
+    def find_table_at_point(self, x: float, y: float) -> Optional[cfg.TableSpec]:
+        for tbl in self.tables:
+            tw, th = tbl.size
+            cx, cy = tbl.center
+            if abs(x - cx) <= tw / 2.0 + cfg.TABLE_CLICK_PAD_X and abs(y - cy) <= th / 2.0 + cfg.TABLE_CLICK_PAD_Y:
+                return tbl
+        return None
+
+    def get_customer_counts(self) -> Tuple[int, int, int]:
+        seated = sum(1 for p in self.pedestrians if p.role == "CUSTOMER" and p.state == "SEATED")
+        walking = sum(1 for p in self.pedestrians if p.role == "CUSTOMER" and p.state != "SEATED")
+        staff = sum(1 for p in self.pedestrians if p.role == "STAFF")
+        return seated, walking, staff
+
+    def get_table_seated_count(self, label: str) -> int:
+        return sum(1 for p in self.pedestrians if p.assigned_table == label and p.state == "SEATED")
+
+    def drain_table_calls(self) -> List[str]:
+        """Trả về danh sách bàn vừa bấm nút gọi robot (mỗi lần gọi chỉ trả một lần)."""
+        calls, self._pending_calls = self._pending_calls, []
+        return calls
+
+    def get_dynamic_circles(self) -> np.ndarray:
+        """Người đang đứng/đi (khách đang ngồi nằm trong ghế nên không tính)."""
+        circles = [(p.x, p.y, p.radius) for p in self.pedestrians if p.state != "SEATED"]
+        if not circles:
+            return np.empty((0, 3), dtype=np.float64)
+        return np.array(circles, dtype=np.float64)
+
+    def check_robot_collision(
+        self, x: float, y: float, radius: float = cfg.ROBOT_RADIUS, include_pedestrians: bool = True,
+    ) -> Tuple[bool, str]:
+        if not self._is_point_clear_of_static(x, y, radius):
+            return True, "static"
+        if include_pedestrians:
+            for p in self.pedestrians:
+                if p.state != "SEATED" and math.hypot(x - p.x, y - p.y) < radius + p.radius - 0.01:
+                    return True, f"pedestrian_{p.ped_id}"
+        return False, ""
 
     def _is_point_clear_of_static(self, x: float, y: float, radius: float) -> bool:
         if x - radius < 0.0 or x + radius > self.width or y - radius < 0.0 or y + radius > self.height:
             return False
         cx = np.clip(x, self.static_aabbs[:, 0], self.static_aabbs[:, 2])
         cy = np.clip(y, self.static_aabbs[:, 1], self.static_aabbs[:, 3])
-        d2 = (x - cx) ** 2 + (y - cy) ** 2
-        return bool(np.all(d2 > radius * radius))
+        return bool(np.all((x - cx) ** 2 + (y - cy) ** 2 > radius * radius))
 
-    def _choose_exit_for_customer(
-        self,
-        p: Pedestrian,
-        avoid_current: bool = False,
-    ) -> Tuple[float, float]:
-        """
-        Choose the optimal least-congested dedicated exit door for a departing customer:
-          - VIP 1 guests exit via their private North VIP 1 exit (`RA VIP 1`)
-          - VIP 2 guests exit via their private South VIP 2 exit (`RA VIP 2`)
-          - Main Dining & Patio guests pick the closest least-busy Public Exit
-            (`LỐI RA 1` South, `LỐI RA 2` West, `LỐI RA 3` East Patio) so leaving traffic
-            splits into 5 non-overlapping streams instead of bottlenecking the main entrance!
-        """
-        tbl = p.assigned_table or ""
-        if tbl in ("VIP 1", "VIP 2"):
-            pool = [d for d in cfg.EXIT_DOORS if d.scope == tbl]
-        else:
-            pool = [d for d in cfg.EXIT_DOORS if d.scope == "PUBLIC"]
-        if not pool:
-            return cfg.ENTRANCE_EXIT_POS
-
-        # Count how many active LEAVING guests are already heading to each exit for dynamic load-balancing
-        load_map: Dict[Tuple[float, float], int] = {d.exit_point: 0 for d in pool}
-        for other in self.pedestrians:
-            if other.ped_id != p.ped_id and other.state == "LEAVING" and other.exit_target in load_map:
-                load_map[other.exit_target] += 1
-
-        def _exit_score(d: cfg.ExitDoorSpec) -> float:
-            dist = math.hypot(p.x - d.exit_point[0], p.y - d.exit_point[1])
-            same_pen = 5.0 if (avoid_current and p.exit_target == d.exit_point and len(pool) > 1) else 0.0
-            return dist + cfg.EXIT_LOAD_PENALTY_M * load_map[d.exit_point] + same_pen
-
-        best = min(pool, key=_exit_score)
-        return best.exit_point
-
-    def _pick_random_waypoint(self, avoid_xy: Optional[Tuple[float, float]] = None) -> Tuple[float, float]:
-        for _ in range(25):
-            wx, wy = self._walk_waypoints[int(self._rng.integers(0, len(self._walk_waypoints)))]
-            jx = wx + float(self._rng.uniform(-0.30, 0.30))
-            jy = wy + float(self._rng.uniform(-0.30, 0.30))
-            if not self._is_point_clear_of_static(jx, jy, cfg.PEDESTRIAN_RADIUS + cfg.PEDESTRIAN_SPAWN_CLEAR):
-                continue
-            if avoid_xy is not None and math.hypot(jx - avoid_xy[0], jy - avoid_xy[1]) < 2.8:
-                continue
-            return (jx, jy)
-        return cfg.PEDESTRIAN_FALLBACK_WAYPOINT
-
-    def _choose_available_seat(self) -> Optional[Tuple[cfg.TableSpec, cfg.SeatSpec]]:
-        candidates: List[Tuple[cfg.TableSpec, cfg.SeatSpec]] = []
-        for tbl in self.tables:
-            for seat in tbl.seats:
-                if (tbl.label, seat.seat_id) not in self._occupied_seats:
-                    candidates.append((tbl, seat))
-        if not candidates:
-            return None
-        return candidates[int(self._rng.integers(0, len(candidates)))]
-
-    def _choose_table_for_group(self, group_size: int) -> Optional[Tuple[cfg.TableSpec, List[cfg.SeatSpec]]]:
-        """Find a single table with >= group_size free seats (prefers empty tables so groups sit together!)."""
-        empty_matches: List[Tuple[cfg.TableSpec, List[cfg.SeatSpec]]] = []
-        partial_matches: List[Tuple[cfg.TableSpec, List[cfg.SeatSpec]]] = []
-        for tbl in self.tables:
-            free_seats = [s for s in tbl.seats if (tbl.label, s.seat_id) not in self._occupied_seats]
-            if len(free_seats) >= group_size:
-                if len(free_seats) == len(tbl.seats):
-                    empty_matches.append((tbl, free_seats[:group_size]))
-                else:
-                    partial_matches.append((tbl, free_seats[:group_size]))
-        pool = empty_matches if empty_matches else partial_matches
-        if not pool:
-            return None
-        return pool[int(self._rng.integers(0, len(pool)))]
-
-    def spawn_continuous_walker(
-        self,
-        robot_positions: Optional[List[Tuple[float, float]]] = None,
-    ) -> Optional[Pedestrian]:
-        """Spawn a calm floor-staff walker patrolling the wide-boulevard dining perimeter loop."""
+    # ------------------------------------------------------------------
+    # Tạo / xoá người
+    # ------------------------------------------------------------------
+    def _spawn_point_ok(self, x: float, y: float, robot_positions: Optional[List[Tuple[float, float]]]) -> bool:
         r = cfg.PEDESTRIAN_RADIUS
-        loop = cfg.STAFF_PATROL_LOOP
-        staff_count = sum(1 for p in self.pedestrians if p.role == "STAFF_WALKER")
-        p_dir = 1 if (staff_count % 2 == 0) else -1
-        start_offset = (staff_count * (len(loop) // 2)) % len(loop)
+        if not self._is_point_clear_of_static(x, y, r + cfg.PEDESTRIAN_SPAWN_CLEAR):
+            return False
+        if any(math.hypot(x - p.x, y - p.y) < 2.0 * r + 0.25 for p in self.pedestrians if p.state != "SEATED"):
+            return False
+        if robot_positions and any(
+            math.hypot(x - rx, y - ry) < r + cfg.ROBOT_RADIUS + cfg.PEDESTRIAN_ROBOT_SPAWN_GAP
+            for rx, ry in robot_positions
+        ):
+            return False
+        return True
 
-        for attempt in range(len(loop)):
-            l_idx = (start_offset + attempt) % len(loop)
-            sx, sy = loop[l_idx]
-            if not self._is_point_clear_of_static(sx, sy, r + cfg.PEDESTRIAN_SPAWN_CLEAR):
+    def spawn_staff(self, robot_positions: Optional[List[Tuple[float, float]]] = None) -> Optional[Pedestrian]:
+        loop = cfg.STAFF_PATROL_LOOP
+        n_staff = sum(1 for p in self.pedestrians if p.role == "STAFF")
+        p_dir = 1 if n_staff % 2 == 0 else -1
+        offset = (n_staff * 3) % len(loop)
+        for k in range(len(loop)):
+            idx = (offset + k) % len(loop)
+            sx, sy = loop[idx]
+            if not self._spawn_point_ok(sx, sy, robot_positions):
                 continue
-            if robot_positions and any(
-                math.hypot(sx - rx, sy - ry) < (r + cfg.ROBOT_RADIUS + cfg.PEDESTRIAN_ROBOT_SPAWN_GAP)
-                for rx, ry in robot_positions
-            ):
-                continue
-            nxt_idx = (l_idx + p_dir) % len(loop)
-            goal = loop[nxt_idx]
-            wps = self._human_router.route((sx, sy), goal, avoid_queue_zone=True)
-            first_tgt = wps.pop(0) if wps else goal
+            nxt = (idx + p_dir) % len(loop)
+            wps = self._router.route((sx, sy), loop[nxt])
+            first = wps.pop(0) if wps else loop[nxt]
             speed = float(self._rng.uniform(cfg.PEDESTRIAN_STAFF_SPEED_MIN, cfg.PEDESTRIAN_STAFF_SPEED_MAX))
-            ang = math.atan2(first_tgt[1] - sy, first_tgt[0] - sx)
+            ang = math.atan2(first[1] - sy, first[0] - sx)
             ped = Pedestrian(
-                ped_id=self._next_ped_id,
-                x=sx, y=sy,
-                vx=speed * math.cos(ang), vy=speed * math.sin(ang), heading=ang,
-                radius=r, speed=speed, target=first_tgt, style_idx=0,
-                role="STAFF_WALKER", state="PATROL", waypoints=wps,
-                patrol_idx=nxt_idx, patrol_dir=p_dir,
+                ped_id=self._next_ped_id, x=sx, y=sy, vx=0.0, vy=0.0, heading=ang,
+                radius=cfg.PEDESTRIAN_RADIUS, speed=speed, target=first, style_idx=0,
+                role="STAFF", state="PATROL", waypoints=wps, patrol_idx=nxt, patrol_dir=p_dir,
             )
             self._next_ped_id += 1
             self.pedestrians.append(ped)
             return ped
         return None
 
-    def get_queued_customers(self) -> List[Pedestrian]:
-        """Return customers currently waiting in order behind the Entrance Security Guard."""
-        queued = [p for p in self.pedestrians if p.role == "CUSTOMER" and p.in_entrance_queue]
-        queued.sort(key=lambda p: (p.queue_slot_idx, p.ped_id))
-        return queued
-
-    def get_queued_customer_count(self) -> int:
-        return sum(1 for p in self.pedestrians if p.role == "CUSTOMER" and p.in_entrance_queue)
-
-    def get_queued_group_count(self) -> int:
-        return len({p.group_id for p in self.pedestrians if p.role == "CUSTOMER" and p.in_entrance_queue})
-
-    def get_active_customer_count(self) -> int:
-        return sum(1 for p in self.pedestrians if p.role == "CUSTOMER")
-
-    def can_user_spawn_group(self, is_solo: bool = False) -> Tuple[bool, str]:
-        """Check all anti-spam & capacity limits for user-triggered customer arrival (group or solo)."""
-        if self.user_spawn_cooldown_s > 0.05:
-            return False, f"Chờ {self.user_spawn_cooldown_s:.1f}s trước khi nhận thêm khách!"
-        total_cust = self.get_active_customer_count()
-        if total_cust >= cfg.USER_MAX_ACTIVE_CUSTOMERS:
-            return False, f"Quán đã đạt giới hạn an toàn ({total_cust}/{cfg.USER_MAX_ACTIVE_CUSTOMERS} khách)!"
-        q_cnt = self.get_queued_customer_count()
-        if q_cnt >= cfg.USER_MAX_QUEUE_CUSTOMERS:
-            return False, f"Hàng đợi cổng đã kín ({q_cnt}/{cfg.USER_MAX_QUEUE_CUSTOMERS} khách) — Chờ Bảo vệ cho vào!"
-        if not is_solo:
-            q_grps = self.get_queued_group_count()
-            if q_grps >= cfg.USER_MAX_QUEUE_GROUPS:
-                return False, f"Đang có {q_grps}/{cfg.USER_MAX_QUEUE_GROUPS} nhóm xếp hàng — Chờ lượt vào!"
-        return True, ""
-
-    def _reassign_entrance_queue_slots(self) -> None:
-        """Compact queued customers cleanly forward along the 3-lane serpentine stanchions preserving group order."""
-        queued = self.get_queued_customers()
-        max_idx = len(cfg.ENTRANCE_QUEUE_SLOTS) - 1
-        for slot_i, ped in enumerate(queued):
-            old_i = ped.queue_slot_idx if ped.queue_slot_idx >= 0 else slot_i
-            ped.queue_slot_idx = slot_i
-            target_idx = min(slot_i, max_idx)
-            # Build exact serpentine intermediate waypoints when crossing U-turns so guests NEVER walk over velvet ropes!
-            if old_i > target_idx and target_idx <= 11:
-                start_k = min(old_i - 1, 11)
-                path_pts = [cfg.ENTRANCE_QUEUE_SLOTS[k] for k in range(start_k, target_idx - 1, -1)]
-                if path_pts:
-                    ped.target = path_pts[0]
-                    ped.waypoints = path_pts[1:]
-                else:
-                    ped.target = cfg.ENTRANCE_QUEUE_SLOTS[target_idx]
-                    ped.waypoints = []
-            else:
-                ped.target = cfg.ENTRANCE_QUEUE_SLOTS[target_idx]
-                ped.waypoints = []
-
-    def _step_security_guard(
-        self,
-        dt: float,
-        robot_circles: Optional[List[Tuple[float, float, float]]],
-    ) -> None:
-        """
-        Meter entrance queue cleanly by GROUP:
-          - Holds velvet barrier closed whenever a robot passes within 1.55 m of the entrance gate.
-          - When admitting a party (group_size >= 2), opens the gate for ALL members of that group
-            to enter together in tidy single-file (0.72 s apart) heading to their shared table,
-            then closes the gate for `GUARD_GROUP_INTERVAL_S` (2.4 s) before admitting the next group!
-          - Solo arrivals (group_size == 1) use single-file spacing (`GUARD_RELEASE_INTERVAL_S`).
-        """
-        self.guard_cooldown_s = max(0.0, self.guard_cooldown_s - dt)
-        self.guard_open_timer_s = max(0.0, self.guard_open_timer_s - dt)
-        self.user_spawn_cooldown_s = max(0.0, self.user_spawn_cooldown_s - dt)
-
-        queued = self.get_queued_customers()
-        if not queued:
-            self.guard_active_group_id = None
-            self.guard_active_group_table = None
-            self.guard_gate_open = self.guard_open_timer_s > 0.0
-            self.guard_hold_reason = ""
-            return
-
-        # Keep slots compacted cleanly in serpentine queue order
-        self._reassign_entrance_queue_slots()
-        head = queued[0]
-        gx, gy = cfg.GUARD_GATE_EXIT_PT
-
-        # If currently mid-admitting a group, keep that group active until its last member passes!
-        continuing_group = (
-            self.guard_active_group_id is not None
-            and head.group_id == self.guard_active_group_id
+    def spawn_customer(self, robot_positions: Optional[List[Tuple[float, float]]] = None) -> Optional[Pedestrian]:
+        """Một khách vào từ cửa và đi tới một ghế trống bất kỳ."""
+        n_cust = sum(1 for p in self.pedestrians if p.role == "CUSTOMER")
+        if n_cust >= cfg.PEOPLE_MAX_CUSTOMERS:
+            return None
+        free = [(t, s) for t in self.tables for s in t.seats if (t.label, s.seat_id) not in self._occupied_seats]
+        if not free:
+            return None
+        sx, sy = cfg.ENTRANCE_POS
+        if not self._spawn_point_ok(sx, sy, robot_positions):
+            return None
+        tbl, seat = free[int(self._rng.integers(0, len(free)))]
+        approach = seat.approach_point
+        if not self._is_point_clear_of_static(approach[0], approach[1], cfg.PEDESTRIAN_RADIUS + cfg.PEDESTRIAN_STATIC_PAD):
+            approach = self._router.nearest_free_world(approach)
+        wps = self._router.route((sx, sy), approach)
+        first = wps.pop(0) if wps else approach
+        speed = float(self._rng.uniform(cfg.PEDESTRIAN_SPEED_MIN, cfg.PEDESTRIAN_SPEED_MAX))
+        ped = Pedestrian(
+            ped_id=self._next_ped_id, x=sx, y=sy, vx=0.0, vy=0.0, heading=math.pi / 2.0,
+            radius=cfg.PEDESTRIAN_RADIUS, speed=speed, target=first,
+            style_idx=int(self._rng.integers(1, 8)),
+            role="CUSTOMER", state="ENTERING", assigned_table=tbl.label, assigned_seat_id=seat.seat_id,
+            seat_center=seat.seat_center, seat_approach=approach, seat_facing=seat.facing_rad, waypoints=wps,
         )
-        if self.guard_active_group_id is not None and not continuing_group:
-            self.guard_active_group_id = None
-            self.guard_active_group_table = None
-
-        active_entering = sum(
-            1 for p in self.pedestrians
-            if p.role == "CUSTOMER" and p.state == "ENTERING" and not p.in_entrance_queue
-        )
-        entry_zone_entering = sum(
-            1 for p in self.pedestrians
-            if p.role == "CUSTOMER"
-            and p.state == "ENTERING"
-            and not p.in_entrance_queue
-            and math.hypot(p.x - gx, p.y - gy) <= cfg.GUARD_ENTRY_ZONE_RADIUS
-        )
-        robot_near_gate = bool(
-            robot_circles
-            and any(math.hypot(rx - gx, ry - gy) < cfg.GUARD_ROBOT_CLEAR_RADIUS for rx, ry, _ in robot_circles)
-        )
-        tx, ty = cfg.GUARD_THROAT_PT
-        ped_at_throat = any(
-            (not p.in_entrance_queue)
-            and p.state in ("ENTERING", "LEAVING")
-            and math.hypot(p.x - tx, p.y - ty) < cfg.GUARD_PED_THROAT_RADIUS
-            for p in self.pedestrians
-        )
-
-        if robot_near_gate:
-            self.guard_hold_reason = "Nhường Robot"
-            self.guard_gate_open = False
-            return
-        # Allow remaining members of an ALREADY-ADMITTED group to stay together behind their leader!
-        if not continuing_group:
-            if entry_zone_entering >= cfg.GUARD_MAX_ENTRY_ZONE_WALKERS or active_entering >= cfg.GUARD_MAX_ACTIVE_ENTERING:
-                self.guard_hold_reason = "Chờ giãn lối"
-                self.guard_gate_open = self.guard_open_timer_s > 0.0
-                return
-        if ped_at_throat or self.guard_cooldown_s > 0.0:
-            self.guard_hold_reason = "Mời nhóm vào" if continuing_group else "Điều tiết vào"
-            self.guard_gate_open = continuing_group or (self.guard_open_timer_s > 0.0)
-            return
-
-        # Admit head-of-line guest through the velvet gate!
-        head.in_entrance_queue = False
-        head.queue_slot_idx = -1
-        goal_pt = head.seat_approach if head.seat_approach is not None else cfg.PEDESTRIAN_FALLBACK_WAYPOINT
-        route = self._human_router.route(cfg.GUARD_GATE_EXIT_PT, goal_pt)
-        if head.y < cfg.GUARD_GATE_EXIT_PT[1] - 0.15:
-            route.insert(0, cfg.GUARD_GATE_EXIT_PT)
-        head.target = route.pop(0) if route else goal_pt
-        head.waypoints = route
-
-        # Check whether more members of THIS SAME group are still right behind in the queue
-        more_in_same_group = any(p.group_id == head.group_id for p in queued[1:])
-        if more_in_same_group:
-            self.guard_active_group_id = head.group_id
-            self.guard_active_group_table = head.assigned_table
-            self.guard_cooldown_s = cfg.GUARD_GROUP_MEMBER_INTERVAL_S
-        else:
-            self.guard_active_group_id = None
-            self.guard_active_group_table = None
-            self.guard_cooldown_s = (
-                cfg.GUARD_GROUP_INTERVAL_S if head.group_size >= 2 else cfg.GUARD_RELEASE_INTERVAL_S
-            )
-
-        self.guard_open_timer_s = cfg.GUARD_OPEN_ANIM_S
-        self.guard_gate_open = True
-        self.guard_hold_reason = ""
-        self.guard_admitted_count += 1
-        self._reassign_entrance_queue_slots()
-
-    def spawn_customer_group(
-        self,
-        group_size: Optional[int] = None,
-        at_entrance: bool = True,
-        robot_positions: Optional[List[Tuple[float, float]]] = None,
-        enforce_user_limit: bool = True,
-    ) -> Tuple[List[Pedestrian], str]:
-        """
-        Spawn a cohesive dining party (2-4 guests) who:
-          1. Respect anti-spam cooldown, max queue (12), and max restaurant capacity (36).
-          2. All share ONE single table with enough free seats (never split across tables!).
-          3. Queue neatly side-by-side in consecutive serpentine slots behind BAO VE and enter together!
-        """
-        is_solo_req = (group_size == 1)
-        if enforce_user_limit:
-            ok, reason = self.can_user_spawn_group(is_solo=is_solo_req)
-            if not ok:
-                return [], reason
-
-        total_cust = sum(1 for p in self.pedestrians if p.role == "CUSTOMER")
-        cap_total = cfg.USER_MAX_ACTIVE_CUSTOMERS if enforce_user_limit else cfg.MAX_CUSTOMERS
-        max_q = cfg.USER_MAX_QUEUE_CUSTOMERS if enforce_user_limit else len(cfg.ENTRANCE_QUEUE_SLOTS)
-        q_now = self.get_queued_customer_count()
-        room_left = min(cap_total - total_cust, (max_q - q_now) if at_entrance else (cap_total - total_cust))
-        if room_left <= 0:
-            return [], "Hàng đợi cổng vào đã đầy — Chờ Bảo vệ cho vào bớt!"
-
-        if group_size is None:
-            desired = int(cfg.CUSTOMER_GROUP_SIZE_CHOICES[int(self._rng.integers(0, len(cfg.CUSTOMER_GROUP_SIZE_CHOICES)))])
-            desired = max(1, min(desired, room_left))
-        else:
-            desired = max(1, min(int(group_size), room_left))
-
-        # Find a single table that fits the entire group (solo uses uniform free-seat pool; groups >=2 share 1 table!)
-        picked = None
-        actual_size = desired
-        if desired == 1:
-            solo_pick = self._choose_available_seat()
-            if solo_pick is not None:
-                picked = (solo_pick[0], [solo_pick[1]])
-                actual_size = 1
-        else:
-            for try_sz in range(desired, 0, -1):
-                picked = self._choose_table_for_group(try_sz)
-                if picked is not None:
-                    actual_size = try_sz
-                    break
-        if picked is None:
-            return [], "Hết bàn trống cho nhóm khách mới!"
-
-        tbl, seats = picked
-        r = cfg.PEDESTRIAN_RADIUS
-
-        # Reserve `actual_size` consecutive slots at the back of the serpentine queue!
-        spawn_slots: List[Tuple[int, Tuple[float, float]]] = []
-        if at_entrance:
-            used_slots = {p.queue_slot_idx for p in self.pedestrians if p.in_entrance_queue}
-            start_slot = (max(used_slots) + 1) if used_slots else 0
-            for s_idx in range(start_slot, min(max_q, len(cfg.ENTRANCE_QUEUE_SLOTS))):
-                qx, qy = cfg.ENTRANCE_QUEUE_SLOTS[s_idx]
-                if not self._is_point_clear_of_static(qx, qy, r + cfg.PEDESTRIAN_SPAWN_CLEAR):
-                    continue
-                if robot_positions and any(
-                    math.hypot(qx - rx, qy - ry) < (r + cfg.ROBOT_RADIUS + cfg.PEDESTRIAN_ROBOT_SPAWN_GAP)
-                    for rx, ry in robot_positions
-                ):
-                    continue
-                if any(
-                    p.state != "SEATED" and math.hypot(qx - p.x, qy - p.y) < (2.0 * r + 0.04)
-                    for p in self.pedestrians
-                ):
-                    continue
-                spawn_slots.append((s_idx, (qx, qy)))
-                if len(spawn_slots) == actual_size:
-                    break
-            if len(spawn_slots) < actual_size:
-                return [], f"Hàng đợi cổng chỉ còn chỗ cho {len(spawn_slots)} khách — Chờ Bảo vệ cho vào!"
-        else:
-            for _ in range(actual_size):
-                sx, sy = self._pick_random_waypoint()
-                spawn_slots.append((-1, (sx, sy)))
-
-        gid = self._next_group_id
-        self._next_group_id += 1
-        # Shared party speed & synchronized stay duration so the group walks and dines together!
-        if actual_size == 1:
-            base_speed = float(self._rng.uniform(cfg.PEDESTRIAN_SPEED_MIN, cfg.PEDESTRIAN_SPEED_MAX))
-        else:
-            base_speed = float(self._rng.uniform(cfg.PEDESTRIAN_SPEED_MIN + 0.08, cfg.PEDESTRIAN_SPEED_MAX - 0.05))
-        base_stay = float(self._rng.uniform(cfg.CUSTOMER_MIN_STAY_S, cfg.CUSTOMER_MAX_STAY_S))
-        group_style = (gid - 1) % len(cfg.PEDESTRIAN_PALETTE)
-
-        created: List[Pedestrian] = []
-        for m_idx, ((s_idx, xy), seat) in enumerate(zip(spawn_slots, seats)):
-            self._occupied_seats.add((tbl.label, seat.seat_id))
-            if at_entrance:
-                first_target = xy
-                route: List[Tuple[float, float]] = []
-                ang = math.pi / 2.0
-                ivx, ivy = 0.0, 0.0
-            else:
-                route = self._human_router.route(xy, seat.approach_point)
-                first_target = route.pop(0) if route else seat.approach_point
-                ang = math.atan2(first_target[1] - xy[1], first_target[0] - xy[0])
-                ivx, ivy = base_speed * math.cos(ang), base_speed * math.sin(ang)
-
-            ped = Pedestrian(
-                ped_id=self._next_ped_id,
-                x=xy[0], y=xy[1],
-                vx=ivx, vy=ivy, heading=ang,
-                radius=r, speed=base_speed, target=first_target,
-                style_idx=group_style,
-                role="CUSTOMER", state="ENTERING",
-                assigned_table=tbl.label,
-                assigned_seat_id=seat.seat_id,
-                seat_center=seat.seat_center,
-                seat_approach=seat.approach_point,
-                seat_facing=seat.facing_rad,
-                waypoints=route,
-                stay_timer_s=base_stay + cfg.GROUP_STAGGER_LEAVE_S * m_idx,
-                in_entrance_queue=at_entrance,
-                queue_slot_idx=s_idx,
-                group_id=gid,
-                group_size=actual_size,
-                group_member_idx=m_idx,
-                table_center=tbl.center,
-            )
-            self._next_ped_id += 1
-            self.pedestrians.append(ped)
-            created.append(ped)
-
-        if at_entrance:
-            self._reassign_entrance_queue_slots()
-        if enforce_user_limit:
-            self.user_spawn_cooldown_s = (
-                cfg.CUSTOMER_SOLO_SPAWN_COOLDOWN_S if actual_size == 1 else cfg.CUSTOMER_SPAWN_COOLDOWN_S
-            )
-
-        vip_tag = " [VIP]" if tbl.is_vip else ""
-        if actual_size == 1:
-            msg = f"Khách lẻ #{created[0].ped_id} (-> bàn {tbl.label}{vip_tag}) đã xếp hàng chờ Bảo vệ duyệt vào!"
-        else:
-            msg = f"Nhóm #{gid} ({actual_size} khách -> bàn {tbl.label}{vip_tag}) đã xếp hàng chờ Bảo vệ duyệt vào!"
-        return created, msg
-
-    def spawn_solo_customer(
-        self,
-        at_entrance: bool = True,
-        robot_positions: Optional[List[Tuple[float, float]]] = None,
-        enforce_user_limit: bool = True,
-    ) -> Tuple[Optional[Pedestrian], str]:
-        """Spawn 1 random solo customer (with optional user anti-spam/capacity guardrails)."""
-        created, msg = self.spawn_customer_group(
-            group_size=1,
-            at_entrance=at_entrance,
-            robot_positions=robot_positions,
-            enforce_user_limit=enforce_user_limit,
-        )
-        return (created[0] if created else None), msg
-
-    def spawn_random_customer(
-        self,
-        at_entrance: bool = True,
-        robot_positions: Optional[List[Tuple[float, float]]] = None,
-    ) -> Optional[Pedestrian]:
-        """Spawn 1 solo customer into the Entrance Queue (backward-compatible API for QA suites)."""
-        created, _ = self.spawn_customer_group(
-            group_size=1,
-            at_entrance=at_entrance,
-            robot_positions=robot_positions,
-            enforce_user_limit=False,
-        )
-        return created[0] if created else None
+        self._occupied_seats.add((tbl.label, seat.seat_id))
+        self._next_ped_id += 1
+        self.pedestrians.append(ped)
+        return ped
 
     def remove_customer(self) -> bool:
         for idx in range(len(self.pedestrians) - 1, -1, -1):
             p = self.pedestrians[idx]
             if p.role == "CUSTOMER":
-                was_queued = p.in_entrance_queue
-                gid = p.group_id
-                tbl_lbl = p.assigned_table
-                if p.assigned_table is not None and p.assigned_seat_id is not None:
-                    self._occupied_seats.discard((p.assigned_table, p.assigned_seat_id))
+                self._release_seat(p)
                 self.pedestrians.pop(idx)
-                if was_queued:
-                    self._reassign_entrance_queue_slots()
-                # If removing a walking member leaves all remaining group mates SEATED, emit their group order!
-                if gid > 0 and gid not in self._group_orders_placed:
-                    mates = [m for m in self.pedestrians if m.role == "CUSTOMER" and m.group_id == gid]
-                    if mates and all(m.state == "SEATED" for m in mates):
-                        self._group_orders_placed.add(gid)
-                        codes = [m.ordered_item_code or "M1" for m in mates]
-                        first_name = mates[0].ordered_item or cfg.RESTAURANT_MENU[0].name
-                        self.pending_customer_orders.append({
-                            "ped_id": mates[0].ped_id,
-                            "group_id": gid,
-                            "table": tbl_lbl,
-                            "item_code": codes[0],
-                            "item_codes": codes,
-                            "item": f"{first_name} (+{len(codes) - 1})" if len(codes) > 1 else first_name,
-                            "cook_time_s": cfg.RESTAURANT_MENU[0].cook_time_s,
-                            "price_vnd": sum(m.ordered_cost_vnd for m in mates),
-                        })
                 return True
         return False
 
     def add_scripted_pedestrian(
-        self,
-        start_xy: Tuple[float, float],
-        target_xy: Tuple[float, float],
-        speed: float = 0.75,
+        self, start_xy: Tuple[float, float], target_xy: Tuple[float, float], speed: float = 0.75,
     ) -> Pedestrian:
-        """Deterministic straight-line walking obstacle helper for headless QA edge-case tests."""
+        """Người đi thẳng, không nhường robot — dùng cho kiểm thử né vật cản."""
         ang = math.atan2(target_xy[1] - start_xy[1], target_xy[0] - start_xy[0])
         ped = Pedestrian(
-            ped_id=self._next_ped_id,
-            x=start_xy[0], y=start_xy[1],
+            ped_id=self._next_ped_id, x=start_xy[0], y=start_xy[1],
             vx=speed * math.cos(ang), vy=speed * math.sin(ang), heading=ang,
-            radius=cfg.PEDESTRIAN_RADIUS, speed=speed, target=target_xy,
-            style_idx=0, role="STAFF_WALKER", state="PATROL",
-            ignore_robots=True,
+            radius=cfg.PEDESTRIAN_RADIUS, speed=speed, target=target_xy, style_idx=0,
+            role="STAFF", state="PATROL", ignore_robots=True,
         )
         self._next_ped_id += 1
         self.pedestrians.append(ped)
         return ped
 
-    def get_customer_counts(self) -> Tuple[int, int, int]:
-        seated = sum(1 for p in self.pedestrians if p.role == "CUSTOMER" and p.state == "SEATED")
-        walking = sum(1 for p in self.pedestrians if p.role == "CUSTOMER" and p.state != "SEATED")
-        staff = sum(1 for p in self.pedestrians if p.role == "STAFF_WALKER")
-        return seated, walking, staff
+    def reset_people(
+        self,
+        num_staff: Optional[int] = None,
+        num_customers: int = 0,
+        robot_positions: Optional[List[Tuple[float, float]]] = None,
+    ) -> None:
+        self.pedestrians.clear()
+        self._occupied_seats.clear()
+        self._pending_calls.clear()
+        self._next_ped_id = 1
+        self._spawn_timer_s = 1.0
+        n_staff = self._num_staff if num_staff is None else int(num_staff)
+        for _ in range(n_staff):
+            self.spawn_staff(robot_positions)
+        for _ in range(num_customers):
+            self.spawn_customer(robot_positions)
 
-    def get_table_seated_count(self, label: str) -> int:
-        return sum(1 for p in self.pedestrians if p.assigned_table == label and p.state == "SEATED")
+    def _release_seat(self, p: Pedestrian) -> None:
+        if p.assigned_table is not None and p.assigned_seat_id is not None:
+            self._occupied_seats.discard((p.assigned_table, p.assigned_seat_id))
+
+    # ------------------------------------------------------------------
+    # Mô phỏng chuyển động
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _min_robot_gap(x: float, y: float, r: float, robot_circles: Optional[List[Circle]]) -> float:
+        if not robot_circles:
+            return 99.0
+        return min(math.hypot(x - rx, y - ry) - (r + rr) for rx, ry, rr in robot_circles)
+
+    def _is_move_valid(
+        self, i: int, old_x: float, old_y: float, nx: float, ny: float,
+        ignore_robots: bool, robot_circles: Optional[List[Circle]],
+    ) -> bool:
+        me = self.pedestrians[i]
+        if not self._is_point_clear_of_static(nx, ny, me.radius + cfg.PEDESTRIAN_STATIC_PAD):
+            return False
+        # Người không bao giờ tiến sát/đi xuyên qua robot
+        if not ignore_robots and robot_circles:
+            for rx, ry, rr in robot_circles:
+                old_gap = math.hypot(old_x - rx, old_y - ry) - (me.radius + rr)
+                new_gap = math.hypot(nx - rx, ny - ry) - (me.radius + rr)
+                if new_gap < cfg.PEDESTRIAN_ROBOT_STOP_GAP and new_gap <= old_gap + 1e-4:
+                    return False
+        # Người không chồng lên nhau
+        for j, other in enumerate(self.pedestrians):
+            if j == i or other.state == "SEATED":
+                continue
+            min_d = cfg.PEDESTRIAN_PEER_HARD_FACTOR * (me.radius + other.radius)
+            new_d = math.hypot(nx - other.x, ny - other.y)
+            if new_d < min_d and new_d < math.hypot(old_x - other.x, old_y - other.y):
+                return False
+        return True
+
+    def _set_route(self, p: Pedestrian, goal: Tuple[float, float], avoid: Optional[List[Circle]] = None) -> None:
+        p.waypoints = self._router.route((p.x, p.y), goal, avoid_circles=avoid)
+        p.target = p.waypoints.pop(0) if p.waypoints else goal
+
+    def _next_patrol_goal(self, p: Pedestrian) -> Tuple[float, float]:
+        loop = cfg.STAFF_PATROL_LOOP
+        if p.patrol_idx < 0:
+            return cfg.PEDESTRIAN_FALLBACK_WAYPOINT
+        return loop[p.patrol_idx]
 
     def _seat_customer(self, p: Pedestrian) -> None:
         p.state = "SEATED"
@@ -837,596 +466,174 @@ class RestaurantEnvironment:
         p.heading = p.seat_facing
         if p.seat_center is not None:
             p.x, p.y = p.seat_center
-        item = cfg.RESTAURANT_MENU[int(self._rng.integers(0, len(cfg.RESTAURANT_MENU)))]
-        p.ordered_item = item.name
-        p.ordered_item_code = item.code
-        p.ordered_cost_vnd = item.price_vnd
+        p.stay_timer_s = float(self._rng.uniform(*cfg.CUSTOMER_STAY_S))
+        wants_robot = float(self._rng.random()) < cfg.CUSTOMER_CALL_PROB
+        p.call_timer_s = float(self._rng.uniform(*cfg.CUSTOMER_CALL_DELAY_S)) if wants_robot else -1.0
 
-        # Solo customer -> emit immediate 1-dish order; Multi-person group -> emit 1 consolidated group order
-        # once all remaining group members sit down together at their shared table!
-        if p.group_size <= 1:
-            self.pending_customer_orders.append({
-                "ped_id": p.ped_id,
-                "group_id": p.group_id,
-                "table": p.assigned_table,
-                "item_code": item.code,
-                "item_codes": [item.code],
-                "item": item.name,
-                "cook_time_s": item.cook_time_s,
-                "price_vnd": item.price_vnd,
-            })
-        elif p.group_id not in self._group_orders_placed:
-            mates = [m for m in self.pedestrians if m.role == "CUSTOMER" and m.group_id == p.group_id]
-            if mates and all(m.state == "SEATED" for m in mates):
-                self._group_orders_placed.add(p.group_id)
-                codes = [m.ordered_item_code or "M1" for m in mates]
-                self.pending_customer_orders.append({
-                    "ped_id": p.ped_id,
-                    "group_id": p.group_id,
-                    "table": p.assigned_table,
-                    "item_code": codes[0],
-                    "item_codes": codes,
-                    "item": f"{item.name} (+{len(codes) - 1})" if len(codes) > 1 else item.name,
-                    "cook_time_s": item.cook_time_s,
-                    "price_vnd": sum(m.ordered_cost_vnd for m in mates),
-                })
+    def _step_seated(self, p: Pedestrian, dt: float, robot_circles: Optional[List[Circle]]) -> None:
+        p.vx, p.vy = 0.0, 0.0
+        if p.call_timer_s > 0.0:
+            p.call_timer_s -= dt
+            if p.call_timer_s <= 0.0 and p.assigned_table is not None:
+                self._pending_calls.append(p.assigned_table)
+        p.stay_timer_s -= dt
+        if p.stay_timer_s > 0.0:
+            return
+        stand = p.seat_approach if p.seat_approach is not None else (p.x, p.y)
+        if self._min_robot_gap(stand[0], stand[1], p.radius, robot_circles) < cfg.PEDESTRIAN_ROBOT_STOP_GAP + 0.05:
+            p.stay_timer_s = 0.5          # Robot đang đứng ngay chỗ đứng dậy -> chờ thêm
+            return
+        self._release_seat(p)
+        p.x, p.y = stand
+        p.state = "LEAVING"
+        self._set_route(p, cfg.EXIT_POS)
 
-    def drain_new_customer_orders(self) -> List[Dict[str, object]]:
-        """Return newly placed seated-customer orders since last drain (non-duplicating)."""
-        if self._drained_order_idx >= len(self.pending_customer_orders):
-            return []
-        new_orders = self.pending_customer_orders[self._drained_order_idx :]
-        self._drained_order_idx = len(self.pending_customer_orders)
-        return list(new_orders)
+    def step_pedestrians(self, dt: float, robot_circles: Optional[List[Circle]] = None) -> None:
+        # Khách đến liên tục
+        if self.auto_customers:
+            self._spawn_timer_s -= dt
+            if self._spawn_timer_s <= 0.0:
+                self.spawn_customer([(c[0], c[1]) for c in (robot_circles or [])])
+                self._spawn_timer_s = float(self._rng.uniform(*cfg.CUSTOMER_SPAWN_INTERVAL_S))
 
-    @staticmethod
-    def _min_robot_surface_gap(
-        x: float,
-        y: float,
-        ped_r: float,
-        robot_circles: Optional[List[Tuple[float, float, float]]],
-    ) -> float:
-        if not robot_circles:
-            return 99.0
-        best = 99.0
-        for rx, ry, rr in robot_circles:
-            g = math.hypot(x - rx, y - ry) - (ped_r + rr)
-            if g < best:
-                best = g
-        return best
-
-    def _is_move_valid_for_ped(
-        self,
-        ped_idx: int,
-        old_x: float,
-        old_y: float,
-        nx: float,
-        ny: float,
-        ped_r: float,
-        ignore_robots: bool,
-        robot_circles: Optional[List[Tuple[float, float, float]]],
-    ) -> bool:
-        if not self._is_point_clear_of_static(nx, ny, ped_r + cfg.PEDESTRIAN_STATIC_PAD):
-            return False
-
-        # One-way velvet-rope queue barrier: LEAVING & PATROL pedestrians NEVER cut through the entrance queue!
-        me = self.pedestrians[ped_idx]
-        if (not ignore_robots) and (not me.in_entrance_queue) and me.state in ("LEAVING", "PATROL"):
-            qx0, qy0, qx1, qy1 = cfg.ENTRANCE_QUEUE_NO_ENTRY_RECT
-            if qx0 <= nx <= qx1 and qy0 <= ny <= qy1:
-                was_inside = (qx0 <= old_x <= qx1 and qy0 <= old_y <= qy1)
-                if not was_inside or (nx <= old_x + 1e-4 and ny <= old_y + 1e-4):
-                    return False
-
-        # Hard anti-overlap barrier against robots: humans NEVER walk into or through a robot.
-        # Only moves that keep surface gap >= STOP_GAP (or strictly increase gap if already closer) are allowed.
-        if not ignore_robots and robot_circles:
-            for rx, ry, rr in robot_circles:
-                old_gap = math.hypot(old_x - rx, old_y - ry) - (ped_r + rr)
-                new_gap = math.hypot(nx - rx, ny - ry) - (ped_r + rr)
-                if new_gap < cfg.PEDESTRIAN_ROBOT_STOP_GAP and new_gap <= old_gap + 1e-4:
-                    return False
-
-        # Soft-hard peer anti-overlap so crowded customers queue instead of phasing through each other
-        for j, other in enumerate(self.pedestrians):
-            if j == ped_idx or other.state == "SEATED":
-                continue
-            min_d = cfg.PEDESTRIAN_PEER_HARD_FACTOR * (ped_r + other.radius)
-            old_d = math.hypot(old_x - other.x, old_y - other.y)
-            new_d = math.hypot(nx - other.x, ny - other.y)
-            if new_d < min_d and new_d < old_d:
-                return False
-
-        return True
-
-    def step_pedestrians(
-        self,
-        dt: float,
-        robot_circles: Optional[List[Tuple[float, float, float]]] = None,
-    ) -> None:
-        # Step Security Guard metering BEFORE moving pedestrians so newly admitted guest steps smoothly forward
-        self._step_security_guard(dt, robot_circles)
         to_remove: List[int] = []
-
         for i, p in enumerate(self.pedestrians):
             if p.state == "SEATED":
-                p.vx, p.vy = 0.0, 0.0
-                p.stay_timer_s -= dt
-                if p.stay_timer_s <= 0.0:
-                    stand_xy = p.seat_approach if p.seat_approach is not None else (p.x, p.y)
-                    if not self._is_point_clear_of_static(stand_xy[0], stand_xy[1], p.radius + cfg.PEDESTRIAN_STATIC_PAD):
-                        stand_xy = self._human_router.nearest_free_world(stand_xy)
-                    # Wait politely in seat if a robot or another departing guest is right on top of the stand-up point
-                    peer_at_stand = any(
-                        j_p != i
-                        and other_p.state == "LEAVING"
-                        and math.hypot(stand_xy[0] - other_p.x, stand_xy[1] - other_p.y) < 0.56
-                        for j_p, other_p in enumerate(self.pedestrians)
-                    )
-                    if (
-                        peer_at_stand
-                        or (
-                            not p.ignore_robots
-                            and self._min_robot_surface_gap(stand_xy[0], stand_xy[1], p.radius, robot_circles)
-                            < cfg.PEDESTRIAN_ROBOT_STOP_GAP + 0.05
-                        )
-                    ):
-                        p.stay_timer_s = 0.5
-                        continue
-                    if p.assigned_table is not None and p.assigned_seat_id is not None:
-                        self._occupied_seats.discard((p.assigned_table, p.assigned_seat_id))
-                    p.x, p.y = stand_xy
-                    exit_pt = self._choose_exit_for_customer(p)
-                    p.exit_target = exit_pt
-                    p.waypoints = self._human_router.route((p.x, p.y), exit_pt, avoid_queue_zone=True)
-                    p.target = p.waypoints.pop(0) if p.waypoints else exit_pt
-                    p.state = "LEAVING"
+                self._step_seated(p, dt, robot_circles)
                 continue
 
-            # Queued customer behind Security Guard velvet rope: follow serpentine lane slots neatly & wait!
-            if p.in_entrance_queue:
-                qdx = p.target[0] - p.x
-                qdy = p.target[1] - p.y
-                qdist = math.hypot(qdx, qdy)
-                if qdist <= 0.10:
-                    if p.waypoints:
-                        p.target = p.waypoints.pop(0)
-                    else:
-                        p.vx, p.vy = 0.0, 0.0
-                        p.heading = math.pi / 2.0  # Face North politely toward Security Guard
-                else:
-                    qspd = min(max(p.speed, 1.05), qdist / max(dt, 1e-3))
-                    qvx, qvy = (qdx / qdist) * qspd, (qdy / qdist) * qspd
-                    nx, ny = p.x + qvx * dt, p.y + qvy * dt
-                    if self._is_move_valid_for_ped(i, p.x, p.y, nx, ny, p.radius, p.ignore_robots, robot_circles):
-                        p.x, p.y = nx, ny
-                        p.vx, p.vy = qvx, qvy
-                        p.heading = math.atan2(qvy, qvx)
-                    else:
-                        p.vx, p.vy = 0.0, 0.0
-                continue
-
-            # Solution 3: Leader-Follower Single-File Cohesion for entering dining groups (2-4 guests)!
-            follow_pred: Optional[Pedestrian] = None
-            follow_speed_scale = 1.0
-            if (
-                not p.ignore_robots
-                and p.role == "CUSTOMER"
-                and p.state == "ENTERING"
-                and p.group_size >= 2
-                and p.group_member_idx >= 1
-            ):
-                dist_tbl = (
-                    math.hypot(p.x - p.table_center[0], p.y - p.table_center[1])
-                    if p.table_center is not None
-                    else 99.0
-                )
-                if dist_tbl > cfg.GROUP_PEEL_OFF_DIST_M:
-                    best_m = -1
-                    for other in self.pedestrians:
-                        if (
-                            other.role == "CUSTOMER"
-                            and other.group_id == p.group_id
-                            and other.state == "ENTERING"
-                            and not other.in_entrance_queue
-                            and other.group_member_idx < p.group_member_idx
-                            and other.group_member_idx > best_m
-                        ):
-                            best_m = other.group_member_idx
-                            follow_pred = other
-
-            dx = p.target[0] - p.x
-            dy = p.target[1] - p.y
+            dx, dy = p.target[0] - p.x, p.target[1] - p.y
             dist = math.hypot(dx, dy)
-
-            reach_r = cfg.PEDESTRIAN_SEAT_REACH if (p.state == "ENTERING" and not p.waypoints) else cfg.PEDESTRIAN_WAYPOINT_REACH
-            if dist < reach_r:
-                if p.state == "PATROL":
-                    if p.waypoints:
-                        p.target = p.waypoints.pop(0)
-                    elif p.patrol_idx >= 0 and not p.ignore_robots:
-                        loop = cfg.STAFF_PATROL_LOOP
-                        p.patrol_idx = (p.patrol_idx + p.patrol_dir) % len(loop)
-                        nxt_goal = loop[p.patrol_idx]
-                        p.waypoints = self._human_router.route((p.x, p.y), nxt_goal, avoid_queue_zone=True)
-                        p.target = p.waypoints.pop(0) if p.waypoints else nxt_goal
-                    else:
-                        nxt_goal = self._pick_random_waypoint(avoid_xy=(p.x, p.y))
-                        p.waypoints = self._human_router.route((p.x, p.y), nxt_goal, avoid_queue_zone=not p.ignore_robots)
-                        p.target = p.waypoints.pop(0) if p.waypoints else nxt_goal
+            reach = cfg.PEDESTRIAN_SEAT_REACH if (p.state == "ENTERING" and not p.waypoints) else cfg.PEDESTRIAN_WAYPOINT_REACH
+            if dist < reach:
+                if p.waypoints:
+                    p.target = p.waypoints.pop(0)
                 elif p.state == "ENTERING":
-                    if p.waypoints:
-                        p.target = p.waypoints.pop(0)
-                    else:
-                        self._seat_customer(p)
-                        continue
+                    self._seat_customer(p)
+                    continue
                 elif p.state == "LEAVING":
-                    if p.waypoints:
-                        p.target = p.waypoints.pop(0)
-                    else:
-                        to_remove.append(i)
+                    to_remove.append(i)
+                    continue
+                elif p.state == "PATROL":
+                    if p.ignore_robots:
+                        p.vx, p.vy = 0.0, 0.0
                         continue
-                dx = p.target[0] - p.x
-                dy = p.target[1] - p.y
-                dist = max(math.hypot(dx, dy), 1e-6)
-
-            # Aim cleanly behind group predecessor when clear of static corners (tidy 0.54m single-file column!)
-            if follow_pred is not None:
-                fdx = follow_pred.x - p.x
-                fdy = follow_pred.y - p.y
-                fdist = math.hypot(fdx, fdy)
-                mid_clear = self._is_point_clear_of_static(
-                    0.5 * (p.x + follow_pred.x),
-                    0.5 * (p.y + follow_pred.y),
-                    p.radius + cfg.PEDESTRIAN_STATIC_PAD,
-                )
-                if 0.05 < fdist <= 2.80 and mid_clear:
-                    p.following_group = True
-                    dx, dy, dist = fdx, fdy, fdist
-                    if fdist < cfg.GROUP_FOLLOW_SPACING_M - 0.14:
-                        follow_speed_scale = 0.0
-                    elif fdist < cfg.GROUP_FOLLOW_SPACING_M + 0.10:
-                        follow_speed_scale = (fdist - (cfg.GROUP_FOLLOW_SPACING_M - 0.14)) / 0.24
-                    elif fdist > 1.25:
-                        follow_speed_scale = 1.15
-                else:
-                    if p.following_group:
-                        # Leader rounded a corner -> re-anchor short corridor route to leader/seat!
-                        p.following_group = False
-                        goal_pt = p.seat_approach if p.seat_approach is not None else cfg.PEDESTRIAN_FALLBACK_WAYPOINT
-                        p.waypoints = self._human_router.route((p.x, p.y), goal_pt)
-                        p.target = p.waypoints.pop(0) if p.waypoints else goal_pt
-                        dx, dy = p.target[0] - p.x, p.target[1] - p.y
-                        dist = max(math.hypot(dx, dy), 1e-6)
-                    if fdist < cfg.GROUP_FOLLOW_SPACING_M:
-                        follow_speed_scale = 0.35
-            elif p.following_group and p.state == "ENTERING":
-                # Reached peel-off radius (<= 2.2 m of shared table) or leader seated -> peel off smoothly to own chair!
-                p.following_group = False
-                goal_pt = p.seat_approach if p.seat_approach is not None else cfg.PEDESTRIAN_FALLBACK_WAYPOINT
-                p.waypoints = self._human_router.route((p.x, p.y), goal_pt)
-                p.target = p.waypoints.pop(0) if p.waypoints else goal_pt
+                    p.patrol_idx = (p.patrol_idx + p.patrol_dir) % len(cfg.STAFF_PATROL_LOOP)
+                    self._set_route(p, self._next_patrol_goal(p))
                 dx, dy = p.target[0] - p.x, p.target[1] - p.y
                 dist = max(math.hypot(dx, dy), 1e-6)
 
-            eff_speed = p.speed * follow_speed_scale
-            ux_des = dx / max(dist, 1e-6)
-            uy_des = dy / max(dist, 1e-6)
-            des_vx = ux_des * eff_speed
-            des_vy = uy_des * eff_speed
+            ux, uy = dx / max(dist, 1e-6), dy / max(dist, 1e-6)
+            des_vx, des_vy = ux * p.speed, uy * p.speed
 
-            # Deterministic straight-line mode for scripted blind-obstacle QA tests (ignore_robots=True)
+            # Người "mù" trong kiểm thử: đi thẳng, chỉ dừng khi đụng vật cản tĩnh
             if p.ignore_robots:
-                nx = p.x + des_vx * dt
-                ny = p.y + des_vy * dt
-                if self._is_move_valid_for_ped(i, p.x, p.y, nx, ny, p.radius, True, robot_circles):
-                    p.x, p.y = nx, ny
-                    p.vx, p.vy = des_vx, des_vy
-                    if eff_speed > 0.05:
-                        p.heading = math.atan2(des_vy, des_vx)
+                nx, ny = p.x + des_vx * dt, p.y + des_vy * dt
+                if self._is_move_valid(i, p.x, p.y, nx, ny, True, robot_circles):
+                    p.x, p.y, p.vx, p.vy = nx, ny, des_vx, des_vy
+                    p.heading = math.atan2(des_vy, des_vx)
                 else:
                     p.vx, p.vy = 0.0, 0.0
                 continue
 
-            # Gentle repulsive steering from static obstacles
-            rep_x, rep_y = 0.0, 0.0
+            # 1. Lực đẩy nhẹ khỏi tường/bàn ghế
+            rep_x = rep_y = 0.0
             cx = np.clip(p.x, self.static_aabbs[:, 0], self.static_aabbs[:, 2])
             cy = np.clip(p.y, self.static_aabbs[:, 1], self.static_aabbs[:, 3])
-            ddx = p.x - cx
-            ddy = p.y - cy
+            ddx, ddy = p.x - cx, p.y - cy
             d = np.hypot(ddx, ddy)
-            influence = p.radius + cfg.PEDESTRIAN_WALL_INFLUENCE
-            if p.state == "ENTERING" and not p.waypoints and dist < 1.0:
-                influence = p.radius + 0.14
-            near_idx = np.where((d < influence) & (d > 1e-6))[0]
-            for idx in near_idx:
-                strength = ((influence - d[idx]) / influence) ** 2 * cfg.PEDESTRIAN_WALL_GAIN
-                rep_x += (ddx[idx] / d[idx]) * strength
-                rep_y += (ddy[idx] / d[idx]) * strength
+            influence = p.radius + (0.14 if (p.state == "ENTERING" and not p.waypoints and dist < 1.0) else cfg.PEDESTRIAN_WALL_INFLUENCE)
+            for k in np.where((d < influence) & (d > 1e-6))[0]:
+                s = ((influence - d[k]) / influence) ** 2 * cfg.PEDESTRIAN_WALL_GAIN
+                rep_x += ddx[k] / d[k] * s
+                rep_y += ddy[k] / d[k] * s
 
-            # Solution 1: Social Force Predictive Keep-Right Lane Formation (1.85 m lookahead!)
-            # Opposing & converging humans smoothly drift to their RIGHT side early -> 2 tidy parallel lanes!
-            right_x, right_y = uy_des, -ux_des  # Right-hand perpendicular in right-handed (X right, Y up) frame!
+            # 2. Giữ khoảng cách với người khác (trượt sang phải để tránh nhau)
             for j, other in enumerate(self.pedestrians):
                 if i == j or other.state == "SEATED":
                     continue
-                pdx = p.x - other.x
-                pdy = p.y - other.y
+                pdx, pdy = p.x - other.x, p.y - other.y
                 pd = math.hypot(pdx, pdy)
-                if pd < 1e-6 or pd > cfg.PEDESTRIAN_PEER_ANTICIPATE_DIST:
-                    continue
-                same_group_pred = (
-                    follow_pred is not None and other.ped_id == follow_pred.ped_id
-                )
-
-                # Predictive Keep-Right lane split for oncoming or stalled peers ahead (only when overlapping < 0.62 m!)
-                if (not same_group_pred) and (not other.in_entrance_queue) and eff_speed > 0.08:
-                    to_ox = other.x - p.x
-                    to_oy = other.y - p.y
-                    fwd_p = to_ox * ux_des + to_oy * uy_des
-                    lat_p = to_ox * right_x + to_oy * right_y
-                    if 0.08 < fwd_p < cfg.PEDESTRIAN_PEER_ANTICIPATE_DIST and -0.58 < lat_p < 0.62:
-                        o_spd = math.hypot(other.vx, other.vy)
-                        oncoming = (o_spd > 0.10 and ((other.vx * ux_des + other.vy * uy_des) / o_spd) < -0.20)
-                        slow_ahead = o_spd < 0.18
-                        if oncoming or slow_ahead:
-                            ant_u = (cfg.PEDESTRIAN_PEER_ANTICIPATE_DIST - pd) / cfg.PEDESTRIAN_PEER_ANTICIPATE_DIST
-                            lat_bias = cfg.PEDESTRIAN_PEER_KEEP_RIGHT_GAIN * ant_u * p.speed
-                            # Steer cleanly RIGHT (if slow blocker is already blocking our right, gently pass left)
-                            side_sign = -0.75 if (slow_ahead and lat_p > 0.20) else 1.0
-                            rep_x += side_sign * right_x * lat_bias
-                            rep_y += side_sign * right_y * lat_bias
-
-                # Close-range separation: 65% radial + 35% right-hand tangential passing (breaks nose-to-nose blocks!)
                 min_sep = p.radius + other.radius + cfg.PEDESTRIAN_PEER_SEP
-                if pd < min_sep:
-                    push = ((min_sep - pd) / min_sep) * cfg.PEDESTRIAN_PEER_GAIN
-                    nx_p = pdx / pd
-                    ny_p = pdy / pd
-                    if same_group_pred:
-                        rep_x += nx_p * push * 0.60
-                        rep_y += ny_p * push * 0.60
-                    else:
-                        # Tangential right-hand slide (-ny_p, +nx_p) keeps opposing people gliding smoothly past each other
-                        rep_x += (0.65 * nx_p - 0.35 * ny_p) * push
-                        rep_y += (0.65 * ny_p + 0.35 * nx_p) * push
+                if 1e-6 < pd < min_sep:
+                    push = (min_sep - pd) / min_sep * cfg.PEDESTRIAN_PEER_GAIN
+                    nxp, nyp = pdx / pd, pdy / pd
+                    rep_x += (0.65 * nxp - 0.35 * nyp) * push
+                    rep_y += (0.65 * nyp + 0.35 * nxp) * push
 
-            # Hierarchical Human-Robot Interaction + Anti-Standoff Crowd Dispersion:
-            #  - Gap > YIELD_GAP (0.48 m) & moving freely: ZERO human push -> robot detects via LiDAR & avoids FIRST!
-            #  - STOP_GAP < Gap <= YIELD_GAP: close-range cooperative sidestep away from robot.
-            #  - Crowd Ring / Doorway Standoff (`stall_s >= 0.65 s` within 1.35 m of robot):
-            #    outer & inner humans step sideways/back AWAY from the robot so rings dissolve in < 1.5 s!
-            #  - Gap <= STOP_GAP: hard barrier inside `_is_move_valid_for_ped` guarantees 0 robot penetration!
-            yielding_to_robot = False
-            nearest_rob: Optional[Tuple[float, float, float, float]] = None
-            standoff_rob: Optional[Tuple[float, float, float, float]] = None
+            # 3. Nhường robot khi đã rất gần (robot tự né bằng LiDAR từ xa trước)
+            nearest: Optional[Tuple[float, float]] = None
             if robot_circles:
+                best_gap = cfg.PEDESTRIAN_ROBOT_YIELD_GAP
                 for rx, ry, rr in robot_circles:
-                    rdx = p.x - rx
-                    rdy = p.y - ry
+                    rdx, rdy = p.x - rx, p.y - ry
                     rd = math.hypot(rdx, rdy)
-                    surf_gap = rd - (p.radius + rr)
-                    if standoff_rob is None or surf_gap < standoff_rob[3]:
-                        standoff_rob = (rx, ry, rr, surf_gap)
-                    if surf_gap < cfg.PEDESTRIAN_ROBOT_YIELD_GAP:
-                        yielding_to_robot = True
-                        if nearest_rob is None or surf_gap < nearest_rob[3]:
-                            nearest_rob = (rx, ry, rr, surf_gap)
-                        nx_u = (rdx / rd) if rd > 1e-5 else 1.0
-                        ny_u = (rdy / rd) if rd > 1e-5 else 0.0
-                        # Human's own right-hand tangent (-ny_u, +nx_u): complementary to robot's right-hand rule!
-                        tx_u, ty_u = -ny_u, nx_u
-                        urgency = (cfg.PEDESTRIAN_ROBOT_YIELD_GAP - max(0.0, surf_gap)) / cfg.PEDESTRIAN_ROBOT_YIELD_GAP
-                        push_r = urgency * cfg.PEDESTRIAN_ROBOT_YIELD_GAIN
-                        push_t = 0.65 * urgency * p.speed
-                        rep_x += nx_u * push_r + tx_u * push_t
-                        rep_y += ny_u * push_r + ty_u * push_t
+                    gap = rd - (p.radius + rr)
+                    if gap < cfg.PEDESTRIAN_ROBOT_YIELD_GAP and rd > 1e-5:
+                        urg = (cfg.PEDESTRIAN_ROBOT_YIELD_GAP - max(0.0, gap)) / cfg.PEDESTRIAN_ROBOT_YIELD_GAP
+                        nxu, nyu = rdx / rd, rdy / rd
+                        rep_x += nxu * urg * cfg.PEDESTRIAN_ROBOT_YIELD_GAIN - nyu * 0.65 * urg * p.speed
+                        rep_y += nyu * urg * cfg.PEDESTRIAN_ROBOT_YIELD_GAIN + nxu * 0.65 * urg * p.speed
+                        if gap < best_gap:
+                            best_gap = gap
+                            nearest = (rx, ry)
 
-            # Mutual-standoff dispersion: if trapped in a crowd ring around a robot >= 0.65 s, step away cleanly!
-            in_standoff = (
-                p.stall_s >= cfg.PEDESTRIAN_STANDOFF_YIELD_S
-                and standoff_rob is not None
-                and standoff_rob[3] < 1.35
-            )
-            if in_standoff and standoff_rob is not None:
-                yielding_to_robot = True
-                if nearest_rob is None:
-                    nearest_rob = standoff_rob
-                rx, ry, _, _ = standoff_rob
-                rdx, rdy = p.x - rx, p.y - ry
-                rd = max(math.hypot(rdx, rdy), 1e-5)
-                ux, uy = rdx / rd, rdy / rd
-                rep_x += (ux * 0.70 - uy * 0.75) * p.speed * 1.4
-                rep_y += (uy * 0.70 + ux * 0.75) * p.speed * 1.4
-
-            tgt_vx = des_vx + rep_x
-            tgt_vy = des_vy + rep_y
-            max_spd = max(p.speed, eff_speed)
+            tgt_vx, tgt_vy = des_vx + rep_x, des_vy + rep_y
             vmag = math.hypot(tgt_vx, tgt_vy)
-            if vmag > max_spd and vmag > 1e-6:
-                tgt_vx = (tgt_vx / vmag) * max_spd
-                tgt_vy = (tgt_vy / vmag) * max_spd
+            if vmag > p.speed:
+                tgt_vx, tgt_vy = tgt_vx / vmag * p.speed, tgt_vy / vmag * p.speed
+            alpha = 0.72 if nearest is not None else cfg.PEDESTRIAN_VEL_SMOOTH_ALPHA
+            vx = (1.0 - alpha) * p.vx + alpha * tgt_vx
+            vy = (1.0 - alpha) * p.vy + alpha * tgt_vy
 
-            # Solution 1: Low-pass velocity inertia (eliminates twitchy back-and-forth jitter!)
-            v_alpha = 0.72 if yielding_to_robot else cfg.PEDESTRIAN_VEL_SMOOTH_ALPHA
-            vx = (1.0 - v_alpha) * p.vx + v_alpha * tgt_vx
-            vy = (1.0 - v_alpha) * p.vy + v_alpha * tgt_vy
-
-            # Candidate move priority: smoothed -> raw target -> right-hand slide -> escape fan -> WAIT!
-            moved = False
+            # 4. Thử lần lượt các bước đi; không bước nào hợp lệ thì đứng chờ
             candidates = [(vx, vy), (tgt_vx, tgt_vy), (vx, 0.0), (0.0, vy)]
-            near_standoff = standoff_rob if (standoff_rob is not None and standoff_rob[3] < 1.35) else None
-            ref_rob = nearest_rob if nearest_rob is not None else (near_standoff if p.stall_s >= 0.35 else None)
-            if (yielding_to_robot or p.stall_s >= 0.35) and ref_rob is not None:
-                rx, ry, _, _ = ref_rob
-                rdx, rdy = p.x - rx, p.y - ry
-                rd = max(math.hypot(rdx, rdy), 1e-5)
-                ux, uy = rdx / rd, rdy / rd
-                step_spd = 0.78 * p.speed
-                candidates.extend([
-                    ((ux * 0.55 - uy * 0.85) * step_spd, (uy * 0.55 + ux * 0.85) * step_spd),
-                    ((ux * 0.55 + uy * 0.85) * step_spd, (uy * 0.55 - ux * 0.85) * step_spd),
-                    (ux * step_spd, uy * step_spd),
-                    (-uy * step_spd, ux * step_spd),
-                    (uy * step_spd, -ux * step_spd),
-                    ((-ux * 0.35 - uy * 0.94) * step_spd, (-uy * 0.35 + ux * 0.94) * step_spd),
-                    ((-ux * 0.35 + uy * 0.94) * step_spd, (-uy * 0.35 - ux * 0.94) * step_spd),
-                ])
-            elif p.stall_s >= 0.30:
-                # Pure human-human corridor knot: prioritize RIGHT-hand sidestep first!
-                base_ang = math.atan2(dy, dx)
-                step_spd = 0.75 * p.speed
-                for d_ang in (-0.85, -1.45, 0.85, 1.45, math.pi):
-                    a = base_ang + d_ang
-                    candidates.append((math.cos(a) * step_spd, math.sin(a) * step_spd))
+            if nearest is not None or p.stall_s >= 0.3:
+                base = math.atan2(p.y - nearest[1], p.x - nearest[0]) if nearest is not None else math.atan2(dy, dx)
+                step = 0.75 * p.speed
+                for da in ((0.6, -0.6, 0.0, 1.2, -1.2) if nearest is not None else (-0.85, 0.85, -1.45, 1.45, math.pi)):
+                    candidates.append((math.cos(base + da) * step, math.sin(base + da) * step))
 
             old_x, old_y = p.x, p.y
+            moved = False
             for cvx, cvy in candidates:
                 if abs(cvx) < 1e-5 and abs(cvy) < 1e-5:
                     continue
-                nx = p.x + cvx * dt
-                ny = p.y + cvy * dt
-                if self._is_move_valid_for_ped(i, p.x, p.y, nx, ny, p.radius, False, robot_circles):
-                    p.x, p.y = nx, ny
-                    p.vx, p.vy = cvx, cvy
+                nx, ny = p.x + cvx * dt, p.y + cvy * dt
+                if self._is_move_valid(i, p.x, p.y, nx, ny, False, robot_circles):
+                    p.x, p.y, p.vx, p.vy = nx, ny, cvx, cvy
                     if math.hypot(cvx, cvy) > 0.08:
-                        des_h = math.atan2(cvy, cvx)
-                        diff_h = (des_h - p.heading + math.pi) % (2.0 * math.pi) - math.pi
+                        dh = (math.atan2(cvy, cvx) - p.heading + math.pi) % (2.0 * math.pi) - math.pi
                         max_dh = cfg.PEDESTRIAN_HEADING_MAX_RATE * dt
-                        p.heading = (p.heading + max(-max_dh, min(max_dh, diff_h)) + math.pi) % (2.0 * math.pi) - math.pi
+                        p.heading = (p.heading + max(-max_dh, min(max_dh, dh)) + math.pi) % (2.0 * math.pi) - math.pi
                     moved = True
                     break
+            if not moved:
+                p.vx, p.vy = 0.0, 0.0
 
-            step_moved = math.hypot(p.x - old_x, p.y - old_y)
-            # Don't count polite group leader-following throttle as a traffic jam stall!
-            if (moved and step_moved >= 0.08 * dt) or (follow_pred is not None and follow_speed_scale < 0.25):
+            if moved and math.hypot(p.x - old_x, p.y - old_y) >= 0.08 * dt:
                 p.stall_s = max(0.0, p.stall_s - 0.8 * dt)
             else:
                 p.stall_s += dt
 
-            # Solution 4: Dynamic crowd-jam detour avoiding BOTH robots AND stalled pedestrian clusters!
+            # 5. Kẹt lâu -> tìm đường vòng tránh robot và đám đông
             if p.stall_s >= cfg.PEDESTRIAN_STALL_REROUTE_S:
                 p.stall_s = 0.0
-                avoid_all = [(rx, ry, rr + p.radius + 0.38) for rx, ry, rr in (robot_circles or [])]
-                for j_o, other_o in enumerate(self.pedestrians):
-                    if j_o != i and other_o.state != "SEATED" and (not other_o.in_entrance_queue) and other_o.stall_s >= 0.90:
-                        avoid_all.append((other_o.x, other_o.y, other_o.radius + 0.15))
-                if p.state == "PATROL":
-                    if p.patrol_idx >= 0:
-                        loop = cfg.STAFF_PATROL_LOOP
-                        nxt_goal = loop[p.patrol_idx]
-                        p.waypoints = self._human_router.route((p.x, p.y), nxt_goal, avoid_circles=avoid_all, avoid_queue_zone=True)
-                        p.target = p.waypoints.pop(0) if p.waypoints else nxt_goal
-                    else:
-                        nxt_goal = self._pick_random_waypoint(avoid_xy=(p.x, p.y))
-                        p.waypoints = self._human_router.route((p.x, p.y), nxt_goal, avoid_circles=avoid_all, avoid_queue_zone=True)
-                        p.target = p.waypoints.pop(0) if p.waypoints else nxt_goal
-                elif p.state == "ENTERING":
-                    goal_pt = p.seat_approach if p.seat_approach is not None else cfg.PEDESTRIAN_FALLBACK_WAYPOINT
-                    if math.hypot(p.x - goal_pt[0], p.y - goal_pt[1]) < 1.25:
+                avoid = [(rx, ry, rr + p.radius + 0.38) for rx, ry, rr in (robot_circles or [])]
+                avoid += [
+                    (o.x, o.y, o.radius + 0.15) for j, o in enumerate(self.pedestrians)
+                    if j != i and o.state != "SEATED" and o.stall_s >= 0.9
+                ]
+                if p.state == "ENTERING":
+                    goal = p.seat_approach or cfg.PEDESTRIAN_FALLBACK_WAYPOINT
+                    if math.hypot(p.x - goal[0], p.y - goal[1]) < 1.25:
                         self._seat_customer(p)
                         continue
-                    p.waypoints = self._human_router.route((p.x, p.y), goal_pt, avoid_circles=avoid_all)
-                    p.target = p.waypoints.pop(0) if p.waypoints else goal_pt
+                    self._set_route(p, goal, avoid)
                 elif p.state == "LEAVING":
-                    exit_pt = self._choose_exit_for_customer(p, avoid_current=True)
-                    p.exit_target = exit_pt
-                    p.waypoints = self._human_router.route((p.x, p.y), exit_pt, avoid_circles=avoid_all, avoid_queue_zone=True)
-                    p.target = p.waypoints.pop(0) if p.waypoints else exit_pt
-
-            if not moved:
-                if yielding_to_robot:
-                    p.vx, p.vy = 0.0, 0.0
-                elif p.state == "PATROL":
-                    if p.patrol_idx >= 0:
-                        loop = cfg.STAFF_PATROL_LOOP
-                        nxt_goal = loop[p.patrol_idx]
-                        p.waypoints = self._human_router.route((p.x, p.y), nxt_goal, avoid_queue_zone=True)
-                        p.target = p.waypoints.pop(0) if p.waypoints else nxt_goal
-                    else:
-                        nxt_goal = self._pick_random_waypoint(avoid_xy=(p.x, p.y))
-                        p.waypoints = self._human_router.route((p.x, p.y), nxt_goal, avoid_queue_zone=True)
-                        p.target = p.waypoints.pop(0) if p.waypoints else nxt_goal
-                elif p.state == "ENTERING" and not p.waypoints and dist < 1.25:
-                    self._seat_customer(p)
-                elif p.state == "LEAVING":
-                    if not self._is_point_clear_of_static(p.x, p.y, p.radius + cfg.PEDESTRIAN_STATIC_PAD):
-                        p.x, p.y = self._human_router.nearest_free_world((p.x, p.y))
-                        exit_pt = p.exit_target if p.exit_target is not None else self._choose_exit_for_customer(p)
-                        p.exit_target = exit_pt
-                        p.waypoints = self._human_router.route((p.x, p.y), exit_pt, avoid_queue_zone=True)
-                        p.target = p.waypoints.pop(0) if p.waypoints else exit_pt
-                    else:
-                        p.vx, p.vy = 0.0, 0.0
+                    self._set_route(p, cfg.EXIT_POS, avoid)
                 else:
-                    p.vx, p.vy = 0.0, 0.0
+                    self._set_route(p, self._next_patrol_goal(p), avoid)
 
         for idx in reversed(to_remove):
             self.pedestrians.pop(idx)
-
-    def get_dynamic_circles(
-        self,
-        extra_circles: Optional[List[Tuple[float, float, float]]] = None,
-    ) -> np.ndarray:
-        circles = [(p.x, p.y, p.radius) for p in self.pedestrians if p.state != "SEATED"]
-        if extra_circles:
-            circles.extend(extra_circles)
-        if not circles:
-            return np.empty((0, 3), dtype=np.float64)
-        return np.array(circles, dtype=np.float64)
-
-    def check_robot_collision(
-        self,
-        x: float,
-        y: float,
-        radius: float = cfg.ROBOT_RADIUS,
-        include_pedestrians: bool = True,
-    ) -> Tuple[bool, str]:
-        if not self._is_point_clear_of_static(x, y, radius):
-            return True, "static"
-        if include_pedestrians:
-            for p in self.pedestrians:
-                if p.state == "SEATED":
-                    continue
-                if math.hypot(x - p.x, y - p.y) < (radius + p.radius - 0.01):
-                    return True, f"pedestrian_{p.ped_id}"
-        return False, ""
-
-    def find_table_at_point(self, x: float, y: float) -> Optional[cfg.TableSpec]:
-        for tbl in self.tables:
-            tw, th = tbl.size
-            cx, cy = tbl.center
-            if abs(x - cx) <= (tw / 2.0 + cfg.TABLE_CLICK_PAD_X) and abs(y - cy) <= (th / 2.0 + cfg.TABLE_CLICK_PAD_Y):
-                return tbl
-        return None
-
-    def is_point_on_pass_counter(self, x: float, y: float) -> bool:
-        c = cfg.PASS_COUNTER_RECT
-        px, py = cfg.PASS_COUNTER_CLICK_PAD_X, cfg.PASS_COUNTER_CLICK_PAD_Y
-        return (c.x - px <= x <= c.x + c.w + px) and (c.y - py <= y <= c.y + c.h + py)
-
-    def reset_people(
-        self,
-        num_customers: int = cfg.STAGE1_INITIAL_CUSTOMERS,
-        num_walkers: int = cfg.STAGE1_INITIAL_WALKERS,
-        robot_positions: Optional[List[Tuple[float, float]]] = None,
-    ) -> None:
-        self.pedestrians.clear()
-        self._occupied_seats.clear()
-        self.pending_customer_orders.clear()
-        self._group_orders_placed.clear()
-        self._drained_order_idx = 0
-        self._next_ped_id = 1
-        self._next_group_id = 1
-        self.guard_cooldown_s = 0.0
-        self.guard_open_timer_s = 0.0
-        self.guard_gate_open = False
-        self.guard_hold_reason = ""
-        self.guard_admitted_count = 0
-        self.guard_active_group_id = None
-        self.guard_active_group_table = None
-        self.user_spawn_cooldown_s = 0.0
-        for _ in range(num_walkers):
-            self.spawn_continuous_walker(robot_positions=robot_positions)
-        for _ in range(num_customers):
-            self.spawn_random_customer(at_entrance=True, robot_positions=robot_positions)

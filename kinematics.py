@@ -84,9 +84,9 @@ def icr_radius(v_l: float, v_r: float, wheelbase: float) -> Optional[float]:
 class DifferentialRobot:
     """2D Differential Drive Robot state, kinematics, footprint, and battery tracker."""
 
-    x: float = cfg.STAGE1_ROBOT_START[0]
-    y: float = cfg.STAGE1_ROBOT_START[1]
-    theta: float = cfg.STAGE1_ROBOT_START[2]
+    x: float = cfg.DEFAULT_ROBOT_POSE[0]
+    y: float = cfg.DEFAULT_ROBOT_POSE[1]
+    theta: float = cfg.DEFAULT_ROBOT_POSE[2]
     wheelbase: float = cfg.ROBOT_WHEELBASE
     length: float = cfg.ROBOT_LENGTH
     width: float = cfg.ROBOT_WIDTH

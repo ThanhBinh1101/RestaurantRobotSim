@@ -1,15 +1,13 @@
 """
-fleet.py — 5-Robot Fleet Manager, Multi-Robot LiDAR Perception, Priority & Anti-Deadlock Coordinator.
+fleet.py — Quản lý đội robot (1..8 robot, thêm/bớt khi đang chạy).
 
-STRICT SENSOR ISOLATION:
-  - Each robot perceives walls, tables, humans, AND the other 4 robots EXCLUSIVELY
-    through its own noisy LiDAR 2D scan (`Lidar2D.scan(..., dynamic_circles=...)`).
-  - `FleetManager` NEVER passes pedestrian coordinates to any planner or costmap.
-  - Inter-robot right-of-way coordination (V2V radio yield) operates ONLY between
-    robots using priority levels:
-      Emergency Battery (5) > Carrying VIP / Manual (4) > Carrying Regular (3)
-      > To Pickup / Low-Batt Charge (2) > Returning Empty (1) > Idle (0),
-    with tie-breaking by lower `robot_id` and automatic Re-planning if stalled > 1.6 s.
+  - Mỗi robot chỉ "thấy" tường, bàn ghế, người và robot khác qua LiDAR của chính nó
+    (`Lidar2D.scan(..., dynamic_circles=...)`); planner không bao giờ nhận toạ độ người.
+  - Các robot cùng cập nhật một bản đồ chiếm dụng (occupancy grid, log-odds) từ LiDAR.
+  - Khi hai robot gặp nhau, robot ưu tiên thấp nhường đường:
+      Pin nguy cấp (5) > Mang món VIP / Lái tay (4) > Mang món (3)
+      > Tới bếp / về sạc (2) > Quay về (1) > Đứng chờ (0)
+    hoà thì robot số nhỏ hơn được đi trước; nhường quá lâu thì tự lập lại đường.
 """
 
 from typing import Dict, List, Optional, Tuple
@@ -24,13 +22,13 @@ from robot_agent import RobotAgent
 
 
 class FleetManager:
-    """Orchestrates 5 concurrent serving robots, shared LiDAR mapping, and priority rules."""
+    """Điều phối nhiều robot, bản đồ LiDAR chung và luật nhường đường."""
 
     def __init__(
         self,
         env: RestaurantEnvironment,
         global_costmap: GlobalCostmap,
-        num_robots: int = cfg.FLEET_TARGET_ROBOTS,
+        num_robots: int = cfg.FLEET_INITIAL_ROBOTS,
         algorithm: str = "A*",
     ) -> None:
         self.env = env
@@ -38,20 +36,10 @@ class FleetManager:
         self.occ_grid = LidarOccupancyGrid()
         self.algorithm = "A*" if algorithm.upper() == "A*" else "Dijkstra"
 
-        count = max(1, min(int(num_robots), len(cfg.FLEET_START_POSES)))
         self.agents: List[RobotAgent] = []
-        for idx in range(count):
-            agent = RobotAgent(
-                robot_id=idx + 1,
-                start_pose=cfg.FLEET_START_POSES[idx],
-                home_dock_idx=idx,
-                home_dock_xy=cfg.CHARGING_DOCKS[idx],
-                color_rgb=cfg.ROBOT_FLEET_COLORS[idx % len(cfg.ROBOT_FLEET_COLORS)],
-                global_costmap=global_costmap,
-                algorithm=self.algorithm,
-                lidar_seed=cfg.DEFAULT_LIDAR_SEED + idx * 17,
-            )
-            self.agents.append(agent)
+        count = max(cfg.FLEET_MIN_ROBOTS, min(int(num_robots), cfg.FLEET_MAX_ROBOTS))
+        for bay_idx in range(count):
+            self.agents.append(self._make_agent(bay_idx))
 
         self.selected_idx: int = 0
         self.robot_robot_collision_count: int = 0
@@ -61,6 +49,56 @@ class FleetManager:
 
         # Perform initial LiDAR sweep for all robots (force full map update)
         self.refresh_all_lidars(force_map_update=True)
+
+    def _make_agent(self, bay_idx: int) -> RobotAgent:
+        return RobotAgent(
+            robot_id=bay_idx + 1,
+            bay_idx=bay_idx,
+            color_rgb=cfg.ROBOT_FLEET_COLORS[bay_idx % len(cfg.ROBOT_FLEET_COLORS)],
+            global_costmap=self.global_costmap,
+            algorithm=self.algorithm,
+            lidar_seed=cfg.DEFAULT_LIDAR_SEED + bay_idx * 17,
+        )
+
+    # ------------------------------------------------------------------
+    # Thêm / bớt robot khi đang chạy
+    # ------------------------------------------------------------------
+    def add_robot(self) -> Tuple[Optional[RobotAgent], str]:
+        """Thêm một robot vào ô đỗ còn trống ở khu tập kết cạnh bếp."""
+        if len(self.agents) >= cfg.FLEET_MAX_ROBOTS:
+            return None, f"Đã đủ tối đa {cfg.FLEET_MAX_ROBOTS} robot"
+        used = {a.bay_idx for a in self.agents}
+        for bay_idx in range(cfg.FLEET_MAX_ROBOTS):
+            if bay_idx in used:
+                continue
+            bx, by = cfg.ROBOT_BAYS[bay_idx]
+            blocked = any(
+                math.hypot(a.robot.x - bx, a.robot.y - by) < a.robot.radius + cfg.ROBOT_RADIUS + 0.15
+                for a in self.agents
+            ) or any(
+                math.hypot(p.x - bx, p.y - by) < p.radius + cfg.ROBOT_RADIUS + 0.10
+                for p in self.env.pedestrians if p.state != "SEATED"
+            )
+            if blocked:
+                continue
+            agent = self._make_agent(bay_idx)
+            self.agents.append(agent)
+            self.agents.sort(key=lambda a: a.robot_id)
+            self.selected_idx = self.agents.index(agent)
+            self.refresh_all_lidars(force_map_update=True)
+            return agent, f"Thêm {agent.name} tại ô {agent.home_label} (tổng {len(self.agents)} robot)"
+        return None, "Các ô đỗ trống đang bị chắn, thử lại sau"
+
+    def remove_robot(self, idx: Optional[int] = None) -> Tuple[Optional[RobotAgent], str]:
+        """Bớt robot đang chọn. Bàn nó đang phục vụ sẽ được trả về hàng chờ."""
+        if len(self.agents) <= cfg.FLEET_MIN_ROBOTS:
+            return None, f"Phải còn ít nhất {cfg.FLEET_MIN_ROBOTS} robot"
+        i = self.selected_idx if idx is None else idx
+        if not 0 <= i < len(self.agents):
+            return None, "Chưa chọn robot"
+        agent = self.agents.pop(i)
+        self.selected_idx = min(i, len(self.agents) - 1)
+        return agent, f"Bớt {agent.name} (còn {len(self.agents)} robot)"
 
     @property
     def selected_agent(self) -> RobotAgent:
@@ -157,61 +195,6 @@ class FleetManager:
             if not occupied:
                 return slot
         return cfg.KITCHEN_PICKUP_POINT
-
-    def _pick_return_target(self, agent: RobotAgent) -> Tuple[float, float]:
-        """
-        Smart Kitchen Staging after serving a table:
-          - Battery <= 25% -> always return directly to dedicated Charging Dock S1..S5.
-          - Battery >= 55% -> stage at first free Kitchen staging slot (up to 2 warm robots near Pass Counter!)
-            cutting next-order dispatch response time by 5-10 s!
-          - Otherwise -> return cleanly to dedicated home dock S1..S5.
-        """
-        if agent.robot.battery_pct <= cfg.BATTERY_LOW_WARN + 5.0:
-            return agent.home_dock_xy
-        candidate_slots = (
-            cfg.KITCHEN_STAGING_SLOTS
-            if agent.robot.battery_pct >= cfg.SMART_STAGING_MIN_BATTERY
-            else (cfg.KITCHEN_PICKUP_POINT,)
-        )
-        for slot in candidate_slots:
-            busy = False
-            for peer in self.agents:
-                if peer.robot_id == agent.robot_id:
-                    continue
-                if math.hypot(peer.robot.x - slot[0], peer.robot.y - slot[1]) < 1.10:
-                    busy = True
-                    break
-                if peer.navigator.goal is not None and math.hypot(peer.navigator.goal[0] - slot[0], peer.navigator.goal[1] - slot[1]) < 0.95:
-                    busy = True
-                    break
-            if not busy:
-                return slot
-        return agent.home_dock_xy
-
-    # ------------------------------------------------------------------
-    # Mission Dispatch Helpers
-    # ------------------------------------------------------------------
-    def assign_selected_to_table(self, table_spec: cfg.TableSpec, sim_time: float) -> Tuple[bool, str]:
-        a = self.selected_agent
-        slot = self.get_pickup_slot(self.selected_idx)
-        return a.assign_table_delivery(table_spec, slot, sim_time)
-
-    def dispatch_demo_5_robots(self, sim_time: float) -> str:
-        """Dispatch all 5 robots simultaneously to 5 distinct zones (VIP 1, VIP 2, Patio P1, B5, B9)."""
-        dispatched = 0
-        for i, a in enumerate(self.agents):
-            if a.mode != "AUTO":
-                a.set_mode("AUTO", sim_time=sim_time)
-            if a.robot.battery_pct <= cfg.BATTERY_LOW_WARN:
-                a.send_to_charge(sim_time, reason="Pin yếu <= 20%")
-                continue
-            tbl_lbl = cfg.STAGE2_DEMO_TABLES[i % len(cfg.STAGE2_DEMO_TABLES)]
-            tbl = self.env.get_table_by_label(tbl_lbl)
-            slot = self.get_pickup_slot(i)
-            ok, _ = a.assign_table_delivery(tbl, slot, sim_time)
-            if ok:
-                dispatched += 1
-        return f"Đã điều phối đồng thời {dispatched}/{len(self.agents)} robot phục vụ!"
 
     # ------------------------------------------------------------------
     # Multi-Robot Priority Yield & Anti-Deadlock Coordinator (V2V Only)
@@ -398,7 +381,7 @@ class FleetManager:
             if batt_msg:
                 latest_msg = batt_msg
             if a.robot.battery_pct <= cfg.BATTERY_LOW_WARN and a.state != "CHARGING":
-                alerts.append(f"{a.name}: {a.robot.battery_pct:.0f}% -> {a.home_dock_label}")
+                alerts.append(f"{a.name}: pin {a.robot.battery_pct:.0f}%")
 
             if a.mode == "MANUAL":
                 # Manual keyboard driving strictly obeys differential drive kinematics & 1-step V_d!
@@ -439,15 +422,11 @@ class FleetManager:
 
             # AUTO mode dwell states (LOADING / SERVING / CHARGING)
             if a.state in ("LOADING", "SERVING", "CHARGING"):
-                was_charging = (a.state == "CHARGING")
-                ret_xy = self._pick_return_target(a)
-                ev = a.step_dwell_timers(dt, sim_time, ret_xy)
+                ev = a.step_dwell_timers(dt, sim_time)
                 if ev:
                     latest_msg = ev
-                dx, dy = 0.0, 0.0
-                if not was_charging:
-                    a.robot.set_velocity_vw(0.0, 0.0, dt=dt)
-                    dx, dy, _ = a.robot.step(dt)
+                a.robot.set_velocity_vw(0.0, 0.0, dt=dt)
+                dx, dy, _ = a.robot.step(dt)
                 a.logger.record_step(
                     sim_time=sim_time, dt=dt, dx=dx, dy=dy,
                     v=a.robot.v, omega=a.robot.omega,
@@ -522,5 +501,6 @@ class FleetManager:
         self._map_tick_counter = 0
         for a in self.agents:
             a.reset()
+        self.selected_idx = 0
         self.env.reset_people(robot_positions=self.get_robot_positions())
         self.refresh_all_lidars(force_map_update=True)

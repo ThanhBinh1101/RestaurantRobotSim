@@ -1,346 +1,235 @@
 """
-orders.py — Stage 3 Menu Order Management, Kitchen Cooking Queue, Pass Counter Chef Gate,
-VIP Priority Ordering, Overdue SLA Alert (> 45 s) & Late-Delivery Apology Speech Bubbles.
+orders.py — Lưu trữ các bàn gọi robot (SQLite) và trạng thái phục vụ.
 
-Pure domain module: ZERO imports of `pygame` or `environment.py`.
+Vòng đời một lượt gọi:
+    CHO (chưa có robot) -> DA_GIAO_VIEC (robot đang tới bếp lấy món)
+        -> DANG_GIAO (robot mang món tới bàn) -> HOAN_THANH
 
-ORDER LIFECYCLE:
-  1. COOKING          : Order placed by seated customer or table click; cooks for `cook_time_s`.
-  2. READY_ON_COUNTER : Finished cooking and placed on Pass Counter (`QUAY RA MON`).
-                        Robots CANNOT pick up until Chef clicks the Pass Counter button (`[C]`)!
-  3. QUEUED_FOR_ROBOT : Chef clicked release -> enters VIP-first priority queue for idle robots.
-  4. ASSIGNED         : Idle robot dispatched to Kitchen Pickup to collect this order.
-  5. DELIVERING       : Robot loaded dish and is carrying it to the table.
-  6. COMPLETED        : Delivered to table; if `wait_time >= ORDER_SLA_WARN_S (45 s)`, robot
-                        automatically sends an apology speech bubble to the customer!
+Mỗi thay đổi trạng thái được ghi ngay xuống CSDL SQLite (`cfg.ORDER_DB_PATH`), nên:
+  - Có thể xem lại toàn bộ lịch sử phục vụ sau khi tắt chương trình.
+  - Khởi động lại sẽ nạp lại các bàn CHƯA được phục vụ (nếu `cfg.ORDER_RESTORE_PENDING`).
+
+Module này không phụ thuộc pygame hay robot: chỉ là "sổ đặt bàn" của nhà hàng.
 """
 
-from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from typing import Dict, List, Optional
+import sqlite3
 
 import config as cfg
 
+WAITING = "CHO"
+ASSIGNED = "DA_GIAO_VIEC"
+DELIVERING = "DANG_GIAO"
+DONE = "HOAN_THANH"
+ACTIVE_STATUSES = (WAITING, ASSIGNED, DELIVERING)
 
-def format_vnd(amount: int) -> str:
-    """Format VND price cleanly as e.g. '65.000đ' or '480k'."""
-    return f"{amount:,}đ".replace(",", ".")
-
-
-def format_vnd_short(amount: int) -> str:
-    """Compact VND formatting for narrow table cells, e.g. '65k', '480k'."""
-    if amount >= 1000 and amount % 1000 == 0:
-        return f"{amount // 1000}k"
-    return format_vnd(amount)
+STATUS_TEXT: Dict[str, str] = {
+    WAITING: "Chờ",
+    ASSIGNED: "Lấy món",
+    DELIVERING: "Đang giao",
+    DONE: "Xong",
+}
 
 
 @dataclass
-class Order:
-    """Single restaurant order placed at a specific table."""
-
-    order_id: int
+class TableCall:
+    call_id: int
     table_label: str
-    table_xy: Tuple[float, float]
     is_vip: bool
-    items: List[cfg.MenuItem] = field(default_factory=list)
-    total_cost_vnd: int = 0
-    total_cook_time_s: float = 0.0
-    cook_remaining_s: float = 0.0
-    created_time_s: float = 0.0
+    source: str                    # "KHACH" (khách bấm nút) | "CLICK" (bấm trên bản đồ) | "KHOI_PHUC"
+    created_s: float               # Thời điểm gọi (giây mô phỏng)
+    status: str = WAITING
+    robot_name: Optional[str] = None
+    assigned_s: Optional[float] = None
+    done_s: Optional[float] = None
+    eta_s: Optional[float] = None  # Ước lượng thời gian tới bàn (cập nhật liên tục)
 
-    ready_time_s: Optional[float] = None
-    released_time_s: Optional[float] = None
-    completed_time_s: Optional[float] = None
+    def wait_s(self, now_s: float) -> float:
+        end = self.done_s if self.done_s is not None else now_s
+        return max(0.0, end - self.created_s)
 
-    status: str = "COOKING"  # COOKING | READY_ON_COUNTER | QUEUED_FOR_ROBOT | ASSIGNED | DELIVERING | COMPLETED
-    assigned_robot_id: Optional[int] = None
-    is_overdue: bool = False
-    overdue_warned: bool = False
-    apology_sent: bool = False
-    apology_text: str = ""
-
-    def wait_time_s(self, sim_time: float) -> float:
-        end_t = self.completed_time_s if self.completed_time_s is not None else sim_time
-        return max(0.0, float(end_t - self.created_time_s))
-
-    def items_summary(self) -> str:
-        if not self.items:
-            return "-"
-        if len(self.items) == 1:
-            return self.items[0].name
-        return f"{self.items[0].name} (+{len(self.items) - 1})"
+    def is_overdue(self, now_s: float) -> bool:
+        return self.status != DONE and self.wait_s(now_s) > cfg.ORDER_SLA_WARN_S
 
 
-@dataclass
-class SpeechBubble:
-    """Transient on-map apology speech bubble rendered above robot/table on late delivery."""
+class OrderStore:
+    """Lớp lưu trữ SQLite. `path=None` -> chỉ lưu trong RAM (dùng cho kiểm thử)."""
 
-    robot_name: str
-    table_label: str
-    world_xy: Tuple[float, float]
-    text: str
-    expire_time_s: float
-
-
-class OrderManager:
-    """Tracks all Kitchen orders, Pass Counter Chef Gate, VIP-first queue, SLA alerts & apologies."""
-
-    def __init__(self, sla_warn_s: float = cfg.ORDER_SLA_WARN_S) -> None:
-        self.sla_warn_s = float(sla_warn_s)
-        self._next_order_id: int = 1
-        self.orders: Dict[int, Order] = {}
-        self.speech_bubbles: List[SpeechBubble] = []
-        self.apology_log: List[Dict[str, object]] = []
-        self.table_served_dishes: Dict[str, List[Dict[str, object]]] = {}
-        self.total_revenue_vnd: int = 0
-        self.completed_count: int = 0
-        self.late_completed_count: int = 0
+    def __init__(self, path: Optional[str] = cfg.ORDER_DB_PATH) -> None:
+        if path is None:
+            self.path = ":memory:"
+        else:
+            p = Path(path)
+            if not p.is_absolute():
+                p = Path(__file__).resolve().parent / p
+            p.parent.mkdir(parents=True, exist_ok=True)
+            self.path = str(p)
+        self.conn = sqlite3.connect(self.path)
+        self.conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS table_calls (
+                id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                session     TEXT    NOT NULL,
+                table_label TEXT    NOT NULL,
+                is_vip      INTEGER NOT NULL,
+                source      TEXT    NOT NULL,
+                status      TEXT    NOT NULL,
+                robot       TEXT,
+                created_s   REAL    NOT NULL,
+                assigned_s  REAL,
+                done_s      REAL,
+                wait_s      REAL,
+                created_at  TEXT    NOT NULL,
+                updated_at  TEXT    NOT NULL
+            )
+            """
+        )
+        self.conn.commit()
+        self.session = datetime.now().strftime("%Y%m%d-%H%M%S")
 
     @staticmethod
-    def get_menu_item_by_code(code: str) -> cfg.MenuItem:
-        for item in cfg.RESTAURANT_MENU:
-            if item.code == code:
-                return item
-        return cfg.RESTAURANT_MENU[0]
+    def _now() -> str:
+        return datetime.now().isoformat(timespec="seconds")
 
-    def create_order(
-        self,
-        table_spec: cfg.TableSpec,
-        items: List[cfg.MenuItem],
-        sim_time: float,
-    ) -> Order:
-        """Create a new order for a table and place it into Kitchen COOKING."""
-        chosen = list(items) if items else [cfg.RESTAURANT_MENU[0]]
-        total_cost = sum(it.price_vnd for it in chosen)
-        # Parallel kitchen burners: cook time = max dish cook time + ORDER_EXTRA_DISH_COOK_S per extra dish
-        total_cook = max(it.cook_time_s for it in chosen) + cfg.ORDER_EXTRA_DISH_COOK_S * max(0, len(chosen) - 1)
-        order = Order(
-            order_id=self._next_order_id,
-            table_label=table_spec.label,
-            table_xy=table_spec.service_point,
-            is_vip=bool(table_spec.is_vip),
-            items=chosen,
-            total_cost_vnd=int(total_cost),
-            total_cook_time_s=float(total_cook),
-            cook_remaining_s=float(total_cook),
-            created_time_s=float(sim_time),
-            status="COOKING",
+    def insert(self, call: TableCall) -> int:
+        cur = self.conn.execute(
+            "INSERT INTO table_calls (session, table_label, is_vip, source, status, robot, created_s,"
+            " assigned_s, done_s, wait_s, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            (self.session, call.table_label, int(call.is_vip), call.source, call.status, call.robot_name,
+             call.created_s, call.assigned_s, call.done_s, None, self._now(), self._now()),
         )
-        self._next_order_id += 1
-        self.orders[order.order_id] = order
-        return order
+        self.conn.commit()
+        return int(cur.lastrowid)
 
-    def step_kitchen(
-        self,
-        dt: float,
-        sim_time: float,
-        auto_chef: bool = False,
-    ) -> List[str]:
-        """Advance cooking timers, check SLA overdue warnings (>45 s), and prune expired bubbles."""
-        events: List[str] = []
-        for order in self.orders.values():
-            if order.status == "COMPLETED":
-                continue
-
-            if order.status == "COOKING":
-                order.cook_remaining_s = max(0.0, order.cook_remaining_s - dt)
-                if order.cook_remaining_s <= 0.0:
-                    order.status = "READY_ON_COUNTER"
-                    order.ready_time_s = float(sim_time)
-                    if not auto_chef:
-                        events.append(
-                            f"Bếp nấu xong #{order.order_id} ({order.table_label}) — Bấm [C] trên Quầy để gọi robot!"
-                        )
-
-            # Auto-Chef releases BOTH freshly finished AND already-waiting Pass Counter orders
-            if auto_chef and order.status == "READY_ON_COUNTER":
-                order.status = "QUEUED_FOR_ROBOT"
-                order.released_time_s = float(sim_time)
-
-            # Check SLA overdue (> 45 s waiting without completion)
-            if order.wait_time_s(sim_time) >= self.sla_warn_s:
-                order.is_overdue = True
-                if not order.overdue_warned:
-                    order.overdue_warned = True
-                    events.append(
-                        f"CẢNH BÁO ĐƠN TRỄ (>{int(self.sla_warn_s)}s): Bàn {order.table_label} (#{order.order_id})!"
-                    )
-
-        self.speech_bubbles = [b for b in self.speech_bubbles if b.expire_time_s > sim_time]
-        # Prune served table dishes older than SERVED_DISH_DISPLAY_S so cleared tables refresh naturally
-        for tbl_lbl in list(self.table_served_dishes.keys()):
-            kept = [
-                d for d in self.table_served_dishes[tbl_lbl]
-                if (sim_time - float(d["served_time_s"])) <= cfg.SERVED_DISH_DISPLAY_S
-            ]
-            if kept:
-                self.table_served_dishes[tbl_lbl] = kept
-            else:
-                del self.table_served_dishes[tbl_lbl]
-        return events
-
-    def chef_release_ready_orders(self, sim_time: float) -> Tuple[int, str]:
-        """
-        Pass Counter Chef Button action: releases ALL cooked orders sitting on `QUAY RA MON`
-        into `QUEUED_FOR_ROBOT` so the VIP-first dispatcher can summon idle robots!
-        """
-        ready = [o for o in self.orders.values() if o.status == "READY_ON_COUNTER"]
-        if not ready:
-            return 0, "Quầy ra món chưa có món chín để gọi robot!"
-        for o in ready:
-            o.status = "QUEUED_FOR_ROBOT"
-            o.released_time_s = float(sim_time)
-        vip_cnt = sum(1 for o in ready if o.is_vip)
-        vip_note = f" (ưu tiên {vip_cnt} đơn VIP)" if vip_cnt > 0 else ""
-        return len(ready), f"Đầu bếp ra {len(ready)} đơn lên hàng đợi robot{vip_note}!"
-
-    def get_cooking_orders(self) -> List[Order]:
-        return [o for o in self.orders.values() if o.status == "COOKING"]
-
-    def get_ready_on_counter_orders(self) -> List[Order]:
-        return sorted(
-            (o for o in self.orders.values() if o.status == "READY_ON_COUNTER"),
-            key=lambda o: (-int(o.is_vip), o.created_time_s),
+    def update(self, call: TableCall, now_s: float) -> None:
+        self.conn.execute(
+            "UPDATE table_calls SET status=?, robot=?, assigned_s=?, done_s=?, wait_s=?, updated_at=? WHERE id=?",
+            (call.status, call.robot_name, call.assigned_s, call.done_s,
+             call.wait_s(now_s) if call.status == DONE else None, self._now(), call.call_id),
         )
+        self.conn.commit()
 
-    def get_counter_display_orders(self) -> List[Order]:
-        """Orders currently plated & sitting on the Pass Counter waiting for Chef/robot pickup."""
-        return sorted(
-            (o for o in self.orders.values() if o.status in ("READY_ON_COUNTER", "QUEUED_FOR_ROBOT")),
-            key=lambda o: (-int(o.is_vip), o.created_time_s),
+    def load_pending_labels(self) -> List[str]:
+        """Các bàn chưa được phục vụ từ những lần chạy trước (mỗi bàn một lần)."""
+        rows = self.conn.execute(
+            "SELECT table_label FROM table_calls WHERE status IN (?,?,?) AND session != ? ORDER BY id",
+            (*ACTIVE_STATUSES, self.session),
+        ).fetchall()
+        seen: List[str] = []
+        for (lbl,) in rows:
+            if lbl not in seen:
+                seen.append(lbl)
+        return seen
+
+    def close_previous_pending(self) -> None:
+        """Đóng các lượt gọi dở dang của phiên trước (đã được nạp lại thành lượt gọi mới)."""
+        self.conn.execute(
+            "UPDATE table_calls SET status='DA_NAP_LAI', updated_at=? WHERE status IN (?,?,?) AND session != ?",
+            (self._now(), *ACTIVE_STATUSES, self.session),
         )
+        self.conn.commit()
 
-    def get_table_served_dishes(self, table_label: str) -> List[str]:
-        """Return list of dish codes (e.g. ['M1', 'M6']) currently plated on this table."""
-        return [str(d["code"]) for d in self.table_served_dishes.get(table_label, [])]
+    def history_count(self) -> int:
+        return int(self.conn.execute("SELECT COUNT(*) FROM table_calls").fetchone()[0])
 
-    def get_queued_orders(self) -> List[Order]:
-        """Priority queue for robot dispatch: VIP FIRST -> Overdue -> Oldest wait time (FIFO)."""
-        return sorted(
-            (o for o in self.orders.values() if o.status == "QUEUED_FOR_ROBOT"),
-            key=lambda o: (-int(o.is_vip), -int(o.is_overdue), o.created_time_s),
-        )
+    def close(self) -> None:
+        self.conn.close()
 
-    def get_active_orders(self) -> List[Order]:
-        """All unserved orders for the Order Dashboard (Overdue -> VIP -> Status urgency -> Age)."""
-        status_rank = {
-            "QUEUED_FOR_ROBOT": 0,
-            "READY_ON_COUNTER": 1,
-            "ASSIGNED": 2,
-            "DELIVERING": 3,
-            "COOKING": 4,
-        }
-        return sorted(
-            (o for o in self.orders.values() if o.status != "COMPLETED"),
-            key=lambda o: (-int(o.is_overdue), -int(o.is_vip), status_rank.get(o.status, 9), o.created_time_s),
-        )
 
-    def get_overdue_orders(self) -> List[Order]:
-        return [o for o in self.orders.values() if o.status != "COMPLETED" and o.is_overdue]
+class OrderBook:
+    """Danh sách lượt gọi của phiên hiện tại + đồng bộ xuống SQLite."""
 
-    def get_table_order_status(self, table_label: str) -> Optional[str]:
-        """Return highest-urgency active order status for map badge highlighting on a table."""
-        active = [o for o in self.orders.values() if o.table_label == table_label and o.status != "COMPLETED"]
-        if not active:
-            return None
-        if any(o.is_overdue for o in active):
-            return "OVERDUE"
-        for st in ("DELIVERING", "ASSIGNED", "QUEUED_FOR_ROBOT", "READY_ON_COUNTER", "COOKING"):
-            if any(o.status == st for o in active):
-                return st
+    def __init__(self, store: Optional[OrderStore] = None) -> None:
+        self.store = store if store is not None else OrderStore(None)
+        self.calls: Dict[int, TableCall] = {}
+        self._local_id = 0
+
+    # --- tạo & truy vấn -------------------------------------------------
+    def active_call_for_table(self, label: str) -> Optional[TableCall]:
+        for c in self.calls.values():
+            if c.table_label == label and c.status in ACTIVE_STATUSES:
+                return c
         return None
 
-    def mark_assigned(self, order: Order, robot_id: int) -> None:
-        order.status = "ASSIGNED"
-        order.assigned_robot_id = int(robot_id)
+    def add_call(self, table: cfg.TableSpec, now_s: float, source: str) -> TableCall:
+        """Bàn gọi robot. Nếu bàn đang chờ rồi thì không tạo thêm lượt gọi trùng."""
+        existing = self.active_call_for_table(table.label)
+        if existing is not None:
+            return existing
+        call = TableCall(0, table.label, bool(table.is_vip), source, now_s)
+        try:
+            call.call_id = self.store.insert(call)
+        except sqlite3.Error:
+            self._local_id -= 1
+            call.call_id = self._local_id
+        self.calls[call.call_id] = call
+        return call
 
-    def mark_delivering(self, order: Order) -> None:
-        order.status = "DELIVERING"
+    def restore_pending(self, env_tables: List[cfg.TableSpec], now_s: float = 0.0) -> List[str]:
+        by_label = {t.label: t for t in env_tables}
+        labels = [lbl for lbl in self.store.load_pending_labels() if lbl in by_label]
+        self.store.close_previous_pending()
+        for lbl in labels:
+            self.add_call(by_label[lbl], now_s, "KHOI_PHUC")
+        return labels
 
-    def requeue_order(self, order: Order) -> None:
-        """Return an interrupted order cleanly back to the VIP-first robot queue (zero lost orders!)."""
-        if order.status in ("ASSIGNED", "DELIVERING"):
-            order.status = "QUEUED_FOR_ROBOT"
-            order.assigned_robot_id = None
+    def active_calls(self) -> List[TableCall]:
+        return [c for c in self.calls.values() if c.status in ACTIVE_STATUSES]
 
-    def complete_order(
-        self,
-        order: Order,
-        robot_name: str,
-        robot_xy: Tuple[float, float],
-        sim_time: float,
-    ) -> str:
-        """Complete an order upon delivery; emit automatic apology speech bubble if overdue (> 45 s)."""
-        if order.status == "COMPLETED":
-            return (
-                order.apology_text
-                or f"{robot_name} giao xong #{order.order_id} ({order.table_label} — {format_vnd(order.total_cost_vnd)})"
-            )
-        order.completed_time_s = float(sim_time)
-        if order.wait_time_s(sim_time) >= self.sla_warn_s:
-            order.is_overdue = True
-        order.status = "COMPLETED"
-        self.completed_count += 1
-        self.total_revenue_vnd += order.total_cost_vnd
+    def waiting_calls(self) -> List[TableCall]:
+        return [c for c in self.calls.values() if c.status == WAITING]
 
-        # Place served dish visuals directly onto the customer's table!
-        dish_list = self.table_served_dishes.setdefault(order.table_label, [])
-        for it in order.items:
-            dish_list.append({"code": it.code, "name": it.name, "served_time_s": float(sim_time)})
-        max_dishes = cfg.SERVED_DISH_MAX_VIP if order.is_vip else cfg.SERVED_DISH_MAX_REGULAR
-        if len(dish_list) > max_dishes:
-            del dish_list[:-max_dishes]
+    def done_calls(self) -> List[TableCall]:
+        return [c for c in self.calls.values() if c.status == DONE]
 
-        if order.is_overdue:
-            self.late_completed_count += 1
-            order.apology_sent = True
-            wait_s = int(round(order.wait_time_s(sim_time)))
-            order.apology_text = (
-                f"{robot_name}: Xin lỗi Quý khách {order.table_label} vì đợi lâu ({wait_s}s)!"
-            )
-            self.speech_bubbles.append(
-                SpeechBubble(
-                    robot_name=robot_name,
-                    table_label=order.table_label,
-                    world_xy=(float(robot_xy[0]), float(robot_xy[1])),
-                    text=order.apology_text,
-                    expire_time_s=float(sim_time) + cfg.APOLOGY_BUBBLE_DURATION_S,
-                )
-            )
-            self.apology_log.append({
-                "order_id": order.order_id,
-                "table": order.table_label,
-                "robot": robot_name,
-                "wait_s": wait_s,
-                "message": order.apology_text,
-            })
-            return order.apology_text
+    def queue_order(self, now_s: float) -> List[TableCall]:
+        """Thứ tự lập lịch: (VIP trước nếu bật) -> bàn chờ lâu hơn trước (FIFO)."""
+        waiting = self.waiting_calls()
+        if cfg.ORDER_VIP_FIRST:
+            waiting.sort(key=lambda c: (-int(c.is_vip), c.created_s, c.call_id))
+        else:
+            waiting.sort(key=lambda c: (c.created_s, c.call_id))
+        return waiting
 
-        return f"{robot_name} giao xong #{order.order_id} ({order.table_label} — {format_vnd(order.total_cost_vnd)})"
+    # --- chuyển trạng thái ----------------------------------------------
+    def _set(self, call: TableCall, status: str, now_s: float) -> None:
+        call.status = status
+        try:
+            self.store.update(call, now_s)
+        except sqlite3.Error:
+            pass
 
-    def fast_forward_oldest_wait(
-        self,
-        delta_s: Optional[float] = None,
-        sim_time: Optional[float] = None,
-    ) -> Optional[Order]:
-        """Testing helper (`[T]`): ages the oldest non-overdue active order by `delta_s` to test SLA & apology."""
-        step_s = float(cfg.ORDER_SLA_WARN_S + 1.0) if delta_s is None else float(delta_s)
-        active = self.get_active_orders()
-        if not active:
-            return None
-        non_overdue = [o for o in active if not o.is_overdue]
-        pool = non_overdue if non_overdue else active
-        oldest = min(pool, key=lambda o: o.created_time_s)
-        oldest.created_time_s -= step_s
-        if sim_time is not None and oldest.wait_time_s(sim_time) >= self.sla_warn_s:
-            oldest.is_overdue = True
-        return oldest
+    def mark_assigned(self, call: TableCall, robot_name: str, now_s: float) -> None:
+        call.robot_name = robot_name
+        call.assigned_s = now_s
+        self._set(call, ASSIGNED, now_s)
+
+    def mark_delivering(self, call: TableCall, now_s: float) -> None:
+        self._set(call, DELIVERING, now_s)
+
+    def mark_done(self, call: TableCall, now_s: float) -> None:
+        call.done_s = now_s
+        call.eta_s = 0.0
+        self._set(call, DONE, now_s)
+
+    def requeue(self, call: TableCall, now_s: float) -> None:
+        """Robot bỏ dở (chuyển MANUAL, hết pin, bị xoá) -> trả bàn về hàng chờ."""
+        call.robot_name = None
+        call.assigned_s = None
+        call.eta_s = None
+        self._set(call, WAITING, now_s)
+
+    # --- thống kê -------------------------------------------------------
+    def avg_wait_done_s(self) -> float:
+        done = self.done_calls()
+        if not done:
+            return 0.0
+        return sum(c.wait_s(c.done_s or 0.0) for c in done) / len(done)
 
     def reset(self) -> None:
-        self._next_order_id = 1
-        self.orders.clear()
-        self.speech_bubbles.clear()
-        self.apology_log.clear()
-        self.table_served_dishes.clear()
-        self.total_revenue_vnd = 0
-        self.completed_count = 0
-        self.late_completed_count = 0
+        for c in self.active_calls():
+            self._set(c, "HUY", c.created_s)
+        self.calls.clear()

@@ -46,6 +46,7 @@ class GlobalPlanResult:
     nodes_expanded: int
     planning_time_ms: float
     success: bool
+    explored: Optional[np.ndarray] = None   # (rows, cols) bool: các ô đã duyệt (để hiển thị A* vs Dijkstra)
 
 
 class GridSearchPlanner:
@@ -218,7 +219,8 @@ class GridSearchPlanner:
                         u = s_i / n_sub
                         world_path.append((x0 + u * (x1 - x0), y0 + u * (y1 - y0)))
                 dt_ms = (time.perf_counter() - t0) * 1000.0
-                return GlobalPlanResult(self.algorithm_name, world_path, nodes_expanded, dt_ms, True)
+                explored = np.frombuffer(bytes(closed), dtype=np.uint8).reshape(rows, cols).astype(bool)
+                return GlobalPlanResult(self.algorithm_name, world_path, nodes_expanded, dt_ms, True, explored)
 
             r = idx // cols
             c = idx - r * cols
@@ -379,6 +381,7 @@ class DWAPlanner:
         self._prev_frontal_min: Optional[float] = None
         self._closing_hold_ticks: int = 0
         self._recovery_turn_dir: Optional[float] = None
+        self.last_candidates: np.ndarray = np.empty((0, 0, 2), dtype=np.float64)
 
     def reset_state(self) -> None:
         self._prev_frontal_min = None
@@ -511,6 +514,7 @@ class DWAPlanner:
     ) -> DWADecision:
         """Select optimal (v, omega) strictly inside V_d using ONLY LiDAR data."""
         x, y, theta = pose
+        self.last_candidates = np.empty((0, 0, 2), dtype=np.float64)
         v_cur, w_cur = vel
         lx, ly = lookahead_xy
         gx, gy = final_goal_xy
@@ -738,6 +742,9 @@ class DWAPlanner:
         )
 
         best_idx = int(np.argmax(total_score))
+        # Lưu một phần quỹ đạo ứng viên hợp lệ để vẽ "quạt" DWA trên giao diện
+        stride = max(1, len(trajs_val) // 24)
+        self.last_candidates = trajs_val[::stride]
         best_v = float(v_val[best_idx])
         best_w = float(w_val[best_idx])
         best_traj = trajs_val[best_idx]
