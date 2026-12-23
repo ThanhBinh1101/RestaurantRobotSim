@@ -59,6 +59,8 @@ class SimulationLogger:
         self._active: Optional[MissionRecord] = None
 
         self._prev_v: float = 0.0
+        self._prev_vx: float = 0.0
+        self._prev_vy: float = 0.0
         self._prev_w: float = 0.0
         self._in_near_miss: bool = False
         self._in_collision: bool = False
@@ -92,11 +94,19 @@ class SimulationLogger:
         min_lidar_range: float,
         collided_truth: bool,
         replanned: bool,
+        vx_r: Optional[float] = None,
+        vy_r: Optional[float] = None,
     ) -> None:
         step_dist = math.hypot(dx, dy)
         self.total_distance_m += step_dist
 
-        dv = (v - self._prev_v) / max(dt, 1e-6)
+        if vx_r is not None and vy_r is not None:
+            # Exact 2D translational acceleration norm (captures lateral acceleration for Omni; equals |dv/dt| for Diff!)
+            dv = math.hypot(vx_r - self._prev_vx, vy_r - self._prev_vy) / max(dt, 1e-6)
+            self._prev_vx = float(vx_r)
+            self._prev_vy = float(vy_r)
+        else:
+            dv = (v - self._prev_v) / max(dt, 1e-6)
         dw = (omega - self._prev_w) / max(dt, 1e-6)
         self._prev_v = v
         self._prev_w = omega
@@ -104,12 +114,15 @@ class SimulationLogger:
         self._dw_sq_total += dw * dw
         self._sample_count += 1
 
-        near_miss_now = min_lidar_range < (cfg.ROBOT_RADIUS + cfg.NEAR_MISS_MARGIN)
-        if near_miss_now and not self._in_near_miss:
+        enter_thresh = cfg.ROBOT_RADIUS + cfg.NEAR_MISS_MARGIN
+        exit_thresh = enter_thresh + 0.04  # Hysteresis against 0.02 m LiDAR Gaussian noise chatter
+        if not self._in_near_miss and min_lidar_range < enter_thresh:
             self.near_miss_count += 1
             if self._active is not None:
                 self._active.near_miss_count += 1
-        self._in_near_miss = near_miss_now
+            self._in_near_miss = True
+        elif self._in_near_miss and min_lidar_range > exit_thresh:
+            self._in_near_miss = False
 
         if collided_truth and not self._in_collision:
             self.collision_count += 1

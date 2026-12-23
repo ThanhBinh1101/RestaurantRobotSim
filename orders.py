@@ -52,6 +52,7 @@ class Order:
     completed_time_s: Optional[float] = None
 
     status: str = "COOKING"  # COOKING | READY_ON_COUNTER | QUEUED_FOR_ROBOT | ASSIGNED | DELIVERING | COMPLETED
+    source: str = "manual"   # "manual" (table click) | "customer" (auto-ordered by seated guest)
     assigned_robot_id: Optional[int] = None
     is_overdue: bool = False
     overdue_warned: bool = False
@@ -107,6 +108,7 @@ class OrderManager:
         table_spec: cfg.TableSpec,
         items: List[cfg.MenuItem],
         sim_time: float,
+        source: str = "manual",
     ) -> Order:
         """Create a new order for a table and place it into Kitchen COOKING."""
         chosen = list(items) if items else [cfg.RESTAURANT_MENU[0]]
@@ -124,6 +126,7 @@ class OrderManager:
             cook_remaining_s=float(total_cook),
             created_time_s=float(sim_time),
             status="COOKING",
+            source=str(source),
         )
         self._next_order_id += 1
         self.orders[order.order_id] = order
@@ -213,12 +216,36 @@ class OrderManager:
         """Return list of dish codes (e.g. ['M1', 'M6']) currently plated on this table."""
         return [str(d["code"]) for d in self.table_served_dishes.get(table_label, [])]
 
+    @staticmethod
+    def effective_priority_time(order: Order) -> float:
+        """
+        Aging Priority Scheduling (Solution 3 — Zero Regular-Table Starvation!):
+          effective_created = created_time_s - (ORDER_VIP_PRIORITY_BONUS_S if VIP else 0).
+        Under normal waits VIP ALWAYS jumps ahead (5s VIP beats 20s regular), while any regular table
+        waiting >25s longer than a fresh VIP is automatically rescued before crossing 45s SLA!
+        """
+        return float(order.created_time_s - (cfg.ORDER_VIP_PRIORITY_BONUS_S if order.is_vip else 0.0))
+
     def get_queued_orders(self) -> List[Order]:
-        """Priority queue for robot dispatch: VIP FIRST -> Overdue -> Oldest wait time (FIFO)."""
+        """Aging VIP-first priority queue: VIP (+25s virtual head start) + Anti-Starvation FIFO."""
         return sorted(
             (o for o in self.orders.values() if o.status == "QUEUED_FOR_ROBOT"),
-            key=lambda o: (-int(o.is_vip), -int(o.is_overdue), o.created_time_s),
+            key=lambda o: (self.effective_priority_time(o), o.order_id),
         )
+
+    def prune_orphaned_customer_orders(self, empty_table_labels) -> int:
+        """Drop unstarted/queued customer auto-orders whose table became completely empty (0 ghost orders!)."""
+        removed = 0
+        for oid in list(self.orders.keys()):
+            o = self.orders[oid]
+            if (
+                o.source == "customer"
+                and o.status in ("COOKING", "READY_ON_COUNTER", "QUEUED_FOR_ROBOT")
+                and o.table_label in empty_table_labels
+            ):
+                del self.orders[oid]
+                removed += 1
+        return removed
 
     def get_active_orders(self) -> List[Order]:
         """All unserved orders for the Order Dashboard (Overdue -> VIP -> Status urgency -> Age)."""

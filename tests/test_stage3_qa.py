@@ -347,9 +347,12 @@ def test_8_stage3_ui_fps_and_ergonomics():
         ui.render_stage3(fleet, om, disp.auto_chef, sim_time=0.55, fps=60.0)
     render_fps = 60.0 / max(time.perf_counter() - r0, 1e-6)
     btn_map = {b.key: b.label for b in ui.buttons}
-    assert btn_map["toggle_autochef"].startswith("[F]"), f"AutoChef hotkey conflict: {btn_map['toggle_autochef']}"
+    assert "toggle_mode" in btn_map and "add_customer" in btn_map and "export_report" in btn_map
     assert btn_map["toggle_path"] == "[V] QĐ"
     assert btn_map["toggle_lidar"] == "[L] Tia" and btn_map["toggle_map"] == "[M] Map"
+    # Removed cluttered buttons per final UX cleanup
+    for removed_k in ("chef_release", "toggle_autochef", "rem_customer", "test_low_batt", "toggle_kinematics", "add_solo"):
+        assert removed_k not in btn_map, f"Removed button still present: {removed_k}"
     ui.quit()
 
     assert render_fps >= 30.0

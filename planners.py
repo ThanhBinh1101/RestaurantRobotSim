@@ -327,6 +327,7 @@ class DWADecision:
     best_trajectory: np.ndarray     # (H+1, 2) world points
     blocked: bool                   # True if robot is stalled / in recovery
     min_lidar_clearance: float      # Min clearance (m) along chosen trajectory
+    vy_cmd: float = 0.0             # Robot-frame lateral velocity vy_R (m/s; nonzero ONLY in OMNI mode!)
 
 
 class DWAPlanner:
@@ -353,10 +354,8 @@ class DWAPlanner:
         self.predict_time = float(predict_time)
         self.sim_dt = float(sim_dt)
         self.horizon_steps = max(3, int(round(self.predict_time / self.sim_dt)))
-        # Precompute strided rollout indices for static walls (step 1 + every stride + final -> 0 wall tunneling, 2x faster!)
-        chk = list(range(0, self.horizon_steps, max(1, cfg.DWA_ROLLOUT_CHECK_STRIDE)))
-        if (self.horizon_steps - 1) not in chk:
-            chk.append(self.horizon_steps - 1)
+        # Check first 4 consecutive ticks (0.05..0.20s) + strided far ticks + final step -> 0 corner clipping!
+        chk = sorted(set(list(range(min(4, self.horizon_steps))) + list(range(0, self.horizon_steps, max(1, cfg.DWA_ROLLOUT_CHECK_STRIDE))) + [self.horizon_steps - 1]))
         self._check_idx = np.array(chk, dtype=np.int32)
         self._full_times = np.arange(1, self.horizon_steps + 1, dtype=np.float64) * self.sim_dt
 
@@ -379,6 +378,8 @@ class DWAPlanner:
         self._prev_frontal_min: Optional[float] = None
         self._closing_hold_ticks: int = 0
         self._recovery_turn_dir: Optional[float] = None
+        self.kinematics_mode: str = cfg.ROBOT_TYPE_DIFF
+        self._omni_dir_rads = np.radians(np.array(cfg.OMNI_DWA_DIR_ANGLES_DEG, dtype=np.float64))
 
     def reset_state(self) -> None:
         self._prev_frontal_min = None
@@ -508,14 +509,34 @@ class DWAPlanner:
         lidar_hits_world: np.ndarray,
         dynamic_clusters: Optional[List[TrackedLidarCluster]] = None,
         v_max_override: Optional[float] = None,
+        force_backoff: bool = False,
+        vel_xy: Optional[Tuple[float, float]] = None,
     ) -> DWADecision:
-        """Select optimal (v, omega) strictly inside V_d using ONLY LiDAR data."""
+        """Select optimal control strictly inside V_d using ONLY LiDAR data (DIFF or holonomic OMNI)."""
+        if self.kinematics_mode == cfg.ROBOT_TYPE_OMNI:
+            vx_c, vy_c = vel_xy if vel_xy is not None else (vel[0], 0.0)
+            return self._compute_omni_velocity(
+                pose=pose,
+                vel_xy=(vx_c, vy_c),
+                w_cur=vel[1],
+                lookahead_xy=lookahead_xy,
+                final_goal_xy=final_goal_xy,
+                lidar_hits_world=lidar_hits_world,
+                dynamic_clusters=dynamic_clusters,
+                v_max_override=v_max_override,
+                force_backoff=force_backoff,
+            )
         x, y, theta = pose
         v_cur, w_cur = vel
         lx, ly = lookahead_xy
         gx, gy = final_goal_xy
 
         v_lo, v_hi, w_lo, w_hi = self.compute_dynamic_window(v_cur, w_cur)
+
+        if force_backoff:
+            return self._safe_backoff_command(
+                pose, (v_lo, v_hi, w_lo, w_hi), lidar_hits_world, dynamic_clusters
+            )
 
         dist_to_final = math.hypot(gx - x, gy - y)
         if dist_to_final <= cfg.GOAL_TOLERANCE:
@@ -869,6 +890,343 @@ class DWAPlanner:
         w_cmd = float(np.clip(w_target, w_lo, w_hi))
         return DWADecision(v_cmd, w_cmd, stay, True, max(0.0, cur_min_dist - self.robot_radius))
 
+    def _safe_backoff_command(
+        self,
+        pose: Tuple[float, float, float],
+        dw: Tuple[float, float, float, float],
+        local_obs: np.ndarray,
+        dynamic_clusters: Optional[List[TrackedLidarCluster]],
+    ) -> DWADecision:
+        """
+        Controlled LiDAR-only reverse back-off strictly inside 1-step V_d to clear
+        multi-robot choke points without ever touching walls or peers behind!
+        """
+        x, y, theta = pose
+        v_lo, v_hi, w_lo, w_hi = dw
+        stay = np.tile(np.array([x, y]), (self.horizon_steps + 1, 1))
+
+        pts_list = []
+        rad_list = []
+        if len(local_obs) > 0:
+            pts_list.append(local_obs)
+            rad_list.append(np.zeros(len(local_obs), dtype=np.float64))
+        if dynamic_clusters:
+            pts_list.append(np.array([[cl.cx, cl.cy] for cl in dynamic_clusters], dtype=np.float64))
+            rad_list.append(np.array([cl.radius for cl in dynamic_clusters], dtype=np.float64))
+
+        rear_clear = True
+        front_clear = False
+        w_target = -0.65
+        min_clr = self.clearance_cap
+        if pts_list:
+            all_obs = np.vstack(pts_list)
+            all_rads = np.concatenate(rad_list)
+            dx_o = all_obs[:, 0] - x
+            dy_o = all_obs[:, 1] - y
+            ang_rel = (np.arctan2(dy_o, dx_o) - theta + math.pi) % (2.0 * math.pi) - math.pi
+            dist_o = np.maximum(0.0, np.hypot(dx_o, dy_o) - all_rads)
+            min_clr = max(0.0, float(np.min(dist_o)) - self.robot_radius)
+            lx_o = dist_o * np.cos(ang_rel)
+            ly_o = dist_o * np.sin(ang_rel)
+            rear_corridor = (
+                (lx_o < 0.05)
+                & (lx_o > -(self.robot_radius + cfg.DWA_REAR_SAFE_CLEAR + 0.14))
+                & (np.abs(ly_o) < (self.robot_radius + 0.14))
+            )
+            front_corridor = (
+                (lx_o > -0.05)
+                & (lx_o < (self.robot_radius + 0.55))
+                & (np.abs(ly_o) < (self.robot_radius + 0.14))
+            )
+            rear_clear = not np.any(rear_corridor)
+            front_clear = not np.any(front_corridor)
+            if rear_clear:
+                left_mask = (ang_rel > 0.0) & (ang_rel < math.radians(120.0))
+                right_mask = (ang_rel < 0.0) & (ang_rel > -math.radians(120.0))
+                left_min = float(np.min(dist_o[left_mask])) if np.any(left_mask) else 9.9
+                right_min = float(np.min(dist_o[right_mask])) if np.any(right_mask) else 9.9
+                w_target = 0.70 if (left_min > right_min + 0.15) else -0.70
+            else:
+                # 360-deg LiDAR gap finder when rear is also boxed: pivot cleanly toward the widest open sector!
+                best_ang = -math.pi / 2.0
+                best_clr_sec = -1.0
+                for b_i in range(12):
+                    c_ang = -math.pi + (b_i + 0.5) * (2.0 * math.pi / 12.0)
+                    diff_b = np.abs((ang_rel - c_ang + math.pi) % (2.0 * math.pi) - math.pi)
+                    in_sec = diff_b < math.radians(22.0)
+                    sec_clr = float(np.min(dist_o[in_sec])) if np.any(in_sec) else 6.5
+                    if sec_clr > best_clr_sec:
+                        best_clr_sec = sec_clr
+                        best_ang = c_ang
+                w_target = float(np.clip(2.0 * best_ang, -self.w_max, self.w_max))
+
+        if rear_clear:
+            v_target = cfg.DWA_RECOVERY_REVERSE_V
+        elif front_clear:
+            v_target = 0.28
+        else:
+            v_target = 0.0
+        v_cmd = float(np.clip(v_target, v_lo, v_hi))
+        w_cmd = float(np.clip(w_target, w_lo, w_hi))
+        return DWADecision(v_cmd, w_cmd, stay, True, min_clr)
+
+    def _compute_omni_velocity(
+        self,
+        pose: Tuple[float, float, float],
+        vel_xy: Tuple[float, float],
+        w_cur: float,
+        lookahead_xy: Tuple[float, float],
+        final_goal_xy: Tuple[float, float],
+        lidar_hits_world: np.ndarray,
+        dynamic_clusters: Optional[List[TrackedLidarCluster]] = None,
+        v_max_override: Optional[float] = None,
+        force_backoff: bool = False,
+    ) -> DWADecision:
+        """
+        100% LiDAR-only Holonomic DWA for 3-Wheel Omni-Directional Robot (`Kinematics of Omni Robot.pdf`):
+          - Samples 360-deg omnidirectional robot-frame velocities (vx_R, vy_R) projected strictly
+            into the 1-step acceleration ball ||v_R - v_R,t|| <= a_max * dt and speed bound v_max.
+          - Independently aligns robot heading smoothly toward the Lookahead tangent while gliding
+            immediately along the clearest LiDAR-safe direction (sideways strafe around pedestrians!).
+        """
+        x, y, theta = pose
+        vx_cur, vy_cur = float(vel_xy[0]), float(vel_xy[1])
+        lx, ly = lookahead_xy
+        gx, gy = final_goal_xy
+
+        dv_max = cfg.OMNI_MAX_ACCEL * self.dt
+        dw_max = cfg.OMNI_MAX_DYAW_RATE * self.dt
+        w_lo = max(-cfg.OMNI_MAX_YAW_RATE, w_cur - dw_max)
+        w_hi = min(cfg.OMNI_MAX_YAW_RATE, w_cur + dw_max)
+        stay = np.tile(np.array([x, y]), (self.horizon_steps + 1, 1))
+
+        def _clamp_accel_ball(vx_t: float, vy_t: float, spd_lim: float) -> Tuple[float, float]:
+            sn = math.hypot(vx_t, vy_t)
+            if sn > spd_lim and sn > 1e-12:
+                vx_t *= spd_lim / sn
+                vy_t *= spd_lim / sn
+            dvx, dvy = vx_t - vx_cur, vy_t - vy_cur
+            dn = math.hypot(dvx, dvy)
+            if dn > dv_max and dn > 1e-12:
+                sc = dv_max / dn
+                vx_t = vx_cur + dvx * sc
+                vy_t = vy_cur + dvy * sc
+            return float(vx_t), float(vy_t)
+
+        dist_to_final = math.hypot(gx - x, gy - y)
+        if dist_to_final <= cfg.GOAL_TOLERANCE:
+            vx_s, vy_s = _clamp_accel_ball(0.0, 0.0, cfg.OMNI_MAX_SPEED)
+            w_s = float(np.clip(0.0, w_lo, w_hi))
+            return DWADecision(vx_s, w_s, stay, False, self.clearance_cap, vy_cmd=vy_s)
+
+        # Gather local LiDAR hits & deduplicate far hits (identical LiDAR-only isolation!)
+        if lidar_hits_world is not None and len(lidar_hits_world) > 0:
+            rel_r = max(cfg.OMNI_MAX_SPEED * self.predict_time + self.clearance_cap + self.robot_radius + 0.5, cfg.DWA_FRONTAL_DIST + 0.5)
+            d2_r = (lidar_hits_world[:, 0] - x) ** 2 + (lidar_hits_world[:, 1] - y) ** 2
+            in_r = d2_r <= rel_r * rel_r
+            local_obs = lidar_hits_world[in_r]
+            d2_local = d2_r[in_r]
+        else:
+            local_obs = np.empty((0, 2), dtype=np.float64)
+            d2_local = np.empty(0, dtype=np.float64)
+
+        if len(local_obs) > 20:
+            near_m = d2_local <= (cfg.DWA_OBS_DEDUP_DIST ** 2)
+            near_p = local_obs[near_m]
+            far_p = local_obs[~near_m]
+            if len(far_p) > 0:
+                q_far = np.floor(far_p / cfg.DWA_OBS_DEDUP_RES).astype(np.int32)
+                _, u_idx = np.unique(q_far, axis=0, return_index=True)
+                local_obs_eval = np.vstack([near_p, far_p[u_idx]]) if len(near_p) > 0 else far_p[u_idx]
+            else:
+                local_obs_eval = near_p
+        else:
+            local_obs_eval = local_obs
+
+        # Desired Lookahead angle in robot frame R_R
+        la_world_ang = math.atan2(ly - y, lx - x)
+        la_rel_ang = normalize_angle(la_world_ang - theta)
+        w_cmd = float(np.clip(1.8 * la_rel_ang, w_lo, w_hi))
+
+        # Holonomic 360-deg LiDAR strafe escape on Watchdog/Cluster backoff!
+        if force_backoff:
+            pts_list = []
+            rad_list = []
+            if len(local_obs_eval) > 0:
+                pts_list.append(local_obs_eval)
+                rad_list.append(np.zeros(len(local_obs_eval), dtype=np.float64))
+            if dynamic_clusters:
+                pts_list.append(np.array([[cl.cx, cl.cy] for cl in dynamic_clusters], dtype=np.float64))
+                rad_list.append(np.array([cl.radius for cl in dynamic_clusters], dtype=np.float64))
+            best_rel = normalize_angle(la_rel_ang + math.pi)
+            min_clr = self.clearance_cap
+            if pts_list:
+                all_o = np.vstack(pts_list)
+                all_r = np.concatenate(rad_list)
+                ang_o = (np.arctan2(all_o[:, 1] - y, all_o[:, 0] - x) - theta + math.pi) % (2.0 * math.pi) - math.pi
+                dist_o = np.maximum(0.0, np.hypot(all_o[:, 0] - x, all_o[:, 1] - y) - all_r)
+                min_clr = max(0.0, float(np.min(dist_o)) - self.robot_radius)
+                best_sec = -1.0
+                for b_i in range(12):
+                    c_ang = -math.pi + (b_i + 0.5) * (2.0 * math.pi / 12.0)
+                    in_s = np.abs((ang_o - c_ang + math.pi) % (2.0 * math.pi) - math.pi) < math.radians(24.0)
+                    s_clr = float(np.min(dist_o[in_s])) if np.any(in_s) else 6.5
+                    if s_clr > best_sec:
+                        best_sec = s_clr
+                        best_rel = c_ang
+            esc_spd = 0.40 if min_clr > 0.08 else 0.25
+            vx_e, vy_e = _clamp_accel_ball(esc_spd * math.cos(best_rel), esc_spd * math.sin(best_rel), cfg.OMNI_MAX_SPEED)
+            return DWADecision(vx_e, w_cmd, stay, True, min_clr, vy_cmd=vy_e)
+
+        eff_v_max = cfg.OMNI_MAX_SPEED if v_max_override is None else min(cfg.OMNI_MAX_SPEED, v_max_override)
+        if dist_to_final < cfg.GOAL_SLOWDOWN_DIST:
+            eff_v_max = min(eff_v_max, max(cfg.GOAL_SLOWDOWN_MIN_V, dist_to_final * 0.95))
+
+        holding = v_max_override is not None and v_max_override <= 0.01
+        if holding:
+            vx_h, vy_h = _clamp_accel_ball(0.0, 0.0, cfg.OMNI_MAX_SPEED)
+            return DWADecision(vx_h, float(np.clip(0.0, w_lo, w_hi)), stay, False, self.clearance_cap, vy_cmd=vy_h)
+
+        # Build 38-candidate 360-deg holonomic fan centered on Lookahead + pure repulsive escape!
+        cand_vx = [0.0]
+        cand_vy = [0.0]
+        speeds = [s for s in cfg.OMNI_DWA_SPEED_SAMPLES if s > 0.0 and s < eff_v_max - 0.05] + [eff_v_max]
+        for spd in speeds:
+            for d_ang in self._omni_dir_rads:
+                ang = la_rel_ang + float(d_ang)
+                cand_vx.append(spd * math.cos(ang))
+                cand_vy.append(spd * math.sin(ang))
+        # Also include direct repulsive candidate away from closest LiDAR hit so corners NEVER graze!
+        if len(local_obs_eval) > 0:
+            d2_ev = (local_obs_eval[:, 0] - x) ** 2 + (local_obs_eval[:, 1] - y) ** 2
+            ni = int(np.argmin(d2_ev))
+            away_ang = normalize_angle(math.atan2(y - local_obs_eval[ni, 1], x - local_obs_eval[ni, 0]) - theta)
+            cand_vx.append(0.45 * math.cos(away_ang))
+            cand_vy.append(0.45 * math.sin(away_ang))
+        vx_arr = np.array(cand_vx, dtype=np.float64)
+        vy_arr = np.array(cand_vy, dtype=np.float64)
+
+        # Cap desired candidates to eff_v_max FIRST, THEN project into exact 1-step acceleration ball ||v - v_cur|| <= a_max * dt!
+        des_spd = np.hypot(vx_arr, vy_arr)
+        over_s = des_spd > eff_v_max
+        if np.any(over_s):
+            sc_s = eff_v_max / np.maximum(des_spd[over_s], 1e-12)
+            vx_arr[over_s] *= sc_s
+            vy_arr[over_s] *= sc_s
+        dvx_a = vx_arr - vx_cur
+        dvy_a = vy_arr - vy_cur
+        dn_a = np.hypot(dvx_a, dvy_a)
+        over_a = dn_a > dv_max
+        if np.any(over_a):
+            sc_a = dv_max / np.maximum(dn_a[over_a], 1e-12)
+            vx_arr[over_a] = vx_cur + dvx_a[over_a] * sc_a
+            vy_arr[over_a] = vy_cur + dvy_a[over_a] * sc_a
+        # Enforce hard physical v_max ceiling & recompute exact post-projection speeds for brake_dist/scoring!
+        spd_a = np.hypot(vx_arr, vy_arr)
+        over_h = spd_a > cfg.OMNI_MAX_SPEED
+        if np.any(over_h):
+            sc_h = cfg.OMNI_MAX_SPEED / np.maximum(spd_a[over_h], 1e-12)
+            vx_arr[over_h] *= sc_h
+            vy_arr[over_h] *= sc_h
+            spd_a = np.hypot(vx_arr, vy_arr)
+
+        # Vectorized holonomic straight-line rollout in world frame R_0 (super fast!)
+        c_th, s_th = math.cos(theta), math.sin(theta)
+        vx_w = vx_arr * c_th - vy_arr * s_th
+        vy_w = vx_arr * s_th + vy_arr * c_th
+        t_steps = np.concatenate(([0.0], self._full_times))
+        trajs = np.empty((len(vx_arr), self.horizon_steps + 1, 2), dtype=np.float64)
+        trajs[:, :, 0] = x + vx_w[:, None] * t_steps[None, :]
+        trajs[:, :, 1] = y + vy_w[:, None] * t_steps[None, :]
+
+        # Static LiDAR clearance check (strided + final step + exact short-horizon braking check!)
+        chk_pts = trajs[:, 1:, :][:, self._check_idx, :]
+        if len(local_obs_eval) > 0:
+            diff_x = chk_pts[:, :, None, 0] - local_obs_eval[None, None, :, 0]
+            diff_y = chk_pts[:, :, None, 1] - local_obs_eval[None, None, :, 1]
+            d_all = np.sqrt(np.min(diff_x * diff_x + diff_y * diff_y, axis=2))
+            min_d_static = np.min(d_all, axis=1)
+            short_clr_static = np.min(d_all[:, : min(4, d_all.shape[1])], axis=1) - self.robot_radius
+        else:
+            min_d_static = np.full(len(vx_arr), self.clearance_cap + self.robot_radius, dtype=np.float64)
+            short_clr_static = np.full(len(vx_arr), self.clearance_cap, dtype=np.float64)
+        clr_static = min_d_static - self.robot_radius
+
+        # Dynamic LiDAR tracked clusters clearance check (ALL clusters evaluated from tick 1; velocity used once age >= MIN_TRACK!)
+        clr_dyn = np.full(len(vx_arr), self.clearance_cap + 1.0, dtype=np.float64)
+        short_clr_dyn = np.full(len(vx_arr), self.clearance_cap + 1.0, dtype=np.float64)
+        closing_obs = False
+        if dynamic_clusters:
+            t_chk = self._full_times[self._check_idx]
+            for cl in dynamic_clusters:
+                use_vel = cl.age_ticks >= cfg.LIDAR_CLUSTER_MIN_TRACK_TICKS
+                cl_vx = cl.vx if use_vel else 0.0
+                cl_vy = cl.vy if use_vel else 0.0
+                cdx, cdy = cl.cx - x, cl.cy - y
+                cdist = math.hypot(cdx, cdy)
+                if use_vel and cdist < 3.6 and (-(cl_vx * cdx + cl_vy * cdy) / max(cdist, 1e-6)) > cfg.DWA_CLOSING_VEL_THRESH:
+                    closing_obs = True
+                cx_t = cl.cx + cl_vx * t_chk
+                cy_t = cl.cy + cl_vy * t_chk
+                dx_c = chk_pts[:, :, 0] - cx_t[None, :]
+                dy_c = chk_pts[:, :, 1] - cy_t[None, :]
+                d_c_steps = np.sqrt(dx_c * dx_c + dy_c * dy_c) - (self.robot_radius + cl.radius)
+                clr_dyn = np.minimum(clr_dyn, np.min(d_c_steps, axis=1))
+                short_clr_dyn = np.minimum(short_clr_dyn, np.min(d_c_steps[:, : min(4, d_c_steps.shape[1])], axis=1))
+
+        # Exact DWA braking-distance safety floor: never exceed speed that can brake to 0 before contact!
+        brake_dist = (spd_a * spd_a) / max(2.0 * cfg.OMNI_MAX_ACCEL, 1e-6)
+        omni_static_margin = max(self.safety_margin, 0.14)
+        eff_dyn_margin = cfg.DWA_DYNAMIC_SAFETY_MARGIN if closing_obs else omni_static_margin
+        admissible = (clr_static >= np.maximum(omni_static_margin, brake_dist + 0.04)) & (clr_dyn >= eff_dyn_margin)
+        if not np.any(admissible):
+            admissible = (clr_static >= 0.07) & (clr_dyn >= 0.07)
+
+        if not np.any(admissible):
+            # Guaranteed-safe fallback: pick the 1-step V_d candidate maximizing short-horizon clearance
+            # (smoothly brakes & steps strictly AWAY from closest wall/chair/pedestrian — 0 corner grazes!)
+            safe_metric = np.minimum(short_clr_static, short_clr_dyn) - 0.08 * spd_a
+            best_s = int(np.argmax(safe_metric))
+            return DWADecision(
+                float(vx_arr[best_s]), w_cmd, trajs[best_s], True,
+                max(0.0, float(min(short_clr_static[best_s], short_clr_dyn[best_s]))),
+                vy_cmd=float(vy_arr[best_s]),
+            )
+
+        clr_val = np.minimum(clr_static, clr_dyn)
+        clr_cap = cfg.DWA_CLEARANCE_CAP_CLOSING if closing_obs else self.clearance_cap
+        clr_norm = np.clip(clr_val, 0.0, clr_cap) / max(clr_cap, 1e-6)
+
+        # Progress toward Lookahead point normalized by reachable step inside current V_d
+        # (scale-invariant even when accelerating from v=0 near walls, preventing near-wall stall!)
+        d_la_now = math.hypot(lx - x, ly - y)
+        end_x = trajs[:, -1, 0]
+        end_y = trajs[:, -1, 1]
+        d_la_end = np.hypot(lx - end_x, ly - end_y)
+        max_reach_spd = max(float(np.max(spd_a)), 0.10)
+        max_step = max(max_reach_spd * self.predict_time, 1e-6)
+        prog_norm = np.clip((d_la_now - d_la_end) / max_step, -1.0, 1.0)
+        spd_norm = spd_a / max(max_reach_spd, 1e-6)
+
+        # Courteous keep-right lateral preference when passing closing dynamic obstacles
+        right_bonus = np.zeros(len(vx_arr), dtype=np.float64)
+        if closing_obs:
+            # Right vector perpendicular to Lookahead heading
+            rx_u = math.sin(la_world_ang)
+            ry_u = -math.cos(la_world_ang)
+            right_proj = (vx_w * rx_u + vy_w * ry_u) / max(max_reach_spd, 1e-6)
+            right_bonus = 0.16 * np.clip(right_proj, -0.5, 1.0)
+
+        scores = self.alpha * prog_norm + self.beta * clr_norm + self.gamma * spd_norm + right_bonus
+        scores = np.where(admissible, scores, -1e9)
+        best_i = int(np.argmax(scores))
+
+        best_vx = float(vx_arr[best_i])
+        best_vy = float(vy_arr[best_i])
+        best_clr = float(clr_val[best_i])
+        stalled = (math.hypot(best_vx, best_vy) < 0.06) and (dist_to_final > 0.6)
+        return DWADecision(best_vx, w_cmd, trajs[best_i], stalled, best_clr, vy_cmd=best_vy)
+
 
 @dataclass
 class NavigationStepInfo:
@@ -880,6 +1238,7 @@ class NavigationStepInfo:
     replanned: bool
     blocked: bool
     status_text: str
+    vy_cmd: float = 0.0             # Robot-frame lateral command vy_R (nonzero ONLY in OMNI mode!)
 
 
 class GlobalLocalNavigator:
@@ -901,6 +1260,7 @@ class GlobalLocalNavigator:
         self.dwa = DWAPlanner()
 
         self.algorithm: str = "A*" if algorithm.upper() == "A*" else "Dijkstra"
+        self.kinematics_mode: str = cfg.ROBOT_TYPE_DIFF
         self.goal: Optional[Tuple[float, float]] = None
         self.current_plan: Optional[GlobalPlanResult] = None
         self.last_lookahead: Optional[Tuple[float, float]] = None
@@ -919,6 +1279,12 @@ class GlobalLocalNavigator:
 
     def _active_planner(self) -> GridSearchPlanner:
         return self.astar if self.algorithm == "A*" else self.dijkstra
+
+    def set_kinematics_mode(self, mode: str) -> None:
+        m = cfg.ROBOT_TYPE_OMNI if str(mode).upper() == cfg.ROBOT_TYPE_OMNI else cfg.ROBOT_TYPE_DIFF
+        self.kinematics_mode = m
+        self.dwa.kinematics_mode = m
+        self.dwa.reset_state()
 
     def set_algorithm(
         self,
@@ -1020,6 +1386,27 @@ class GlobalLocalNavigator:
         self._last_sim_time = 0.0
         self.last_status = "Idle (Click map to set goal)"
 
+    def _brake_step(
+        self,
+        vel: Tuple[float, float],
+        vel_xy: Optional[Tuple[float, float]] = None,
+    ) -> Tuple[float, float, float]:
+        """Compute exact 1-step V_d braking command (vx_cmd, vy_cmd, omega_cmd) for DIFF or OMNI."""
+        if self.kinematics_mode == cfg.ROBOT_TYPE_OMNI and vel_xy is not None:
+            vx_c, vy_c = float(vel_xy[0]), float(vel_xy[1])
+            spd = math.hypot(vx_c, vy_c)
+            dv_max = cfg.OMNI_MAX_ACCEL * cfg.DT
+            if spd <= dv_max or spd <= 1e-9:
+                vx_b, vy_b = 0.0, 0.0
+            else:
+                sc = (spd - dv_max) / spd
+                vx_b, vy_b = vx_c * sc, vy_c * sc
+            dw_max = cfg.OMNI_MAX_DYAW_RATE * cfg.DT
+            w_b = float(np.clip(0.0, vel[1] - dw_max, vel[1] + dw_max))
+            return vx_b, vy_b, w_b
+        v_lo, v_hi, w_lo, w_hi = self.dwa.compute_dynamic_window(vel[0], vel[1])
+        return float(np.clip(0.0, v_lo, v_hi)), 0.0, float(np.clip(0.0, w_lo, w_hi))
+
     def compute_control(
         self,
         pose: Tuple[float, float, float],
@@ -1028,6 +1415,8 @@ class GlobalLocalNavigator:
         sim_time: float,
         v_max_override: Optional[float] = None,
         force_replan: bool = False,
+        force_backoff: bool = False,
+        vel_xy: Optional[Tuple[float, float]] = None,
     ) -> NavigationStepInfo:
         """
         Execute one Global+Local navigation tick using ONLY robot pose, vel,
@@ -1038,24 +1427,16 @@ class GlobalLocalNavigator:
         self.local_costmap.update_from_lidar(lidar_hits_world, sim_time, robot_xy=(pose[0], pose[1]))
 
         if self.goal is None:
-            v_lo, v_hi, w_lo, w_hi = self.dwa.compute_dynamic_window(vel[0], vel[1])
-            return NavigationStepInfo(
-                float(np.clip(0.0, v_lo, v_hi)),
-                float(np.clip(0.0, w_lo, w_hi)),
-                False, None, None, False, False, self.last_status,
-            )
+            vx_b, vy_b, w_b = self._brake_step(vel, vel_xy)
+            return NavigationStepInfo(vx_b, w_b, False, None, None, False, False, self.last_status, vy_cmd=vy_b)
 
         x, y, _ = pose
         dist_goal = math.hypot(self.goal[0] - x, self.goal[1] - y)
         if dist_goal <= cfg.GOAL_TOLERANCE:
             self.clear_goal()
             self.last_status = "Goal Reached!"
-            v_lo, v_hi, w_lo, w_hi = self.dwa.compute_dynamic_window(vel[0], vel[1])
-            return NavigationStepInfo(
-                float(np.clip(0.0, v_lo, v_hi)),
-                float(np.clip(0.0, w_lo, w_hi)),
-                True, None, None, False, False, self.last_status,
-            )
+            vx_b, vy_b, w_b = self._brake_step(vel, vel_xy)
+            return NavigationStepInfo(vx_b, w_b, True, None, None, False, False, self.last_status, vy_cmd=vy_b)
 
         # Stuck / blockage / oscillation monitor:
         # Triggers Re-planning if progress < 0.15m for >= 2.0s, DWA blocked >= 2.0s,
@@ -1094,12 +1475,8 @@ class GlobalLocalNavigator:
             res = self.set_goal((x, y), self.goal, sim_time=sim_time, use_local_costmap=True)
             replanned = res.success
             if not res.success:
-                v_lo, v_hi, w_lo, w_hi = self.dwa.compute_dynamic_window(vel[0], vel[1])
-                return NavigationStepInfo(
-                    float(np.clip(0.0, v_lo, v_hi)),
-                    float(np.clip(0.0, w_lo, w_hi)),
-                    False, None, None, False, True, self.last_status,
-                )
+                vx_b, vy_b, w_b = self._brake_step(vel, vel_xy)
+                return NavigationStepInfo(vx_b, w_b, False, None, None, False, True, self.last_status, vy_cmd=vy_b)
 
         la_pt = self.lookahead.get_lookahead_point(x, y)
         if la_pt is None:
@@ -1114,6 +1491,8 @@ class GlobalLocalNavigator:
             lidar_hits_world=self.local_costmap.get_static_lidar_points(),
             dynamic_clusters=self.local_costmap.get_tracked_dynamic_clusters(),
             v_max_override=v_max_override,
+            force_backoff=force_backoff,
+            vel_xy=vel_xy,
         )
         self.last_trajectory = decision.best_trajectory
 
@@ -1135,4 +1514,5 @@ class GlobalLocalNavigator:
             replanned=replanned,
             blocked=decision.blocked,
             status_text=self.last_status,
+            vy_cmd=decision.vy_cmd,
         )

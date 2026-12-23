@@ -1,18 +1,18 @@
 """
-main.py — Stage 3 Entry Point: Complete Hoi An 5-Robot Restaurant & Order Management System.
+main.py — Final Production Entry Point (Stage 4 Complete):
+Hoi An Ancient Town Multi-Robot Restaurant Serving Simulation.
 
-Integrates:
-  - 26m x 20m Hoi An Ancient Town 2.5D floorplan (17 Tables / 102 Seats, 5 Charging Docks S1-S5,
-    Kitchen + clickable Pass Counter Chef Button, Bar with solid stools, Reception, 2x20 VIP, Patio P1-P3)
-  - 5 Concurrent Serving Robots (R1-R5), LiDAR-only perception, Collaborative Log-Odds Mapping,
-    Priority/Anti-Deadlock rules, Battery/Charging Auto-Return (<=20% warn -> >=90%), Manual/Auto Mode
-  - Stage 3 Order & Kitchen Management:
-      * 7-dish Hoi An Menu with cook times & VND pricing (`M1-M7`)
-      * Table click ordering + Seated customer auto-ordering
-      * Separate Kitchen Pass Counter Chef Button (`[C] RA MÓN`) gating robot dispatch
-      * VIP-First Order Queue & Fault-Tolerant Dispatcher (`orders.py`, `dispatcher.py`)
-      * Live Waiting-Order Dashboard (Table, Dishes, Cost, Wait Timer, Status)
-      * Overdue SLA Alert (> 45 s) & automatic Robot Apology Speech Bubble upon late delivery
+Features:
+  - Pre-Simulation R1-R5 Configurator Modal (choose Differential 2-Wheel or Omni 3-Wheel per robot)
+  - 26m x 20m Hoi An 2.5D Floorplan (17 Tables / 102 Seats, 2x 20-Seat VIP Rooms, 5 Charging Docks S1-S5,
+    8 Hierarchical Kitchen Chefs, Clickable On-Map Pass Counter Button, 5 Load-Balanced Exit Doors)
+  - 5 Concurrent Serving Robots (R1-R5), Strictly Isolated LiDAR-Only Perception & Collaborative Log-Odds Map
+  - Switchable Global Planner (A* / Dijkstra) + Lookahead + LiDAR-Only DWA (Diff & Holonomic Omni) + Re-plan
+  - Clean AUTO <-> MANUAL Mode Switching with Wall/Pedestrian Safety & Immediate Auto Resume
+  - Click Any Table -> Floating On-Table Menu Popup (M1-M7) for Instant Order Placement
+  - Unified [+ Thêm Khách] Spawner (Solo / Regular Groups 2-4 / Realistic VIP Banquet Parties 15-20!)
+  - Live Order Queue Dashboard, Overdue SLA Alerts (>45s), Robot Apology Bubbles, Zoom/Pan, Fullscreen [F11]
+  - Stage 4 BTL Report Exporter ([E] Xuất BTL): Exports CSV Telemetry & Matplotlib Performance Charts
 """
 
 from typing import Optional
@@ -20,6 +20,7 @@ import sys
 import pygame
 
 import config as cfg
+from benchmark_report import export_live_session_report
 from costmap import GlobalCostmap
 from dispatcher import OrderDispatcher
 from environment import RestaurantEnvironment
@@ -28,11 +29,18 @@ from orders import OrderManager, format_vnd
 from ui_pygame import Stage3PygameUI
 
 
-def _read_manual_keyboard() -> tuple:
-    """Read WASD / Arrow keys into desired (v_cmd, omega_cmd) within physical bounds."""
+def _read_manual_keyboard(is_omni: bool = False) -> tuple:
+    """Read keyboard into desired command within physical bounds (DIFF: v,w | OMNI: vx_r,vy_r,w)."""
     keys = pygame.key.get_pressed()
     fwd = keys[pygame.K_w] or keys[pygame.K_UP]
     rev = keys[pygame.K_s] or keys[pygame.K_DOWN]
+    if is_omni:
+        vx_cmd = (cfg.MANUAL_V_SPEED if fwd else 0.0) - (cfg.MANUAL_V_SPEED if rev else 0.0)
+        vy_cmd = (cfg.MANUAL_V_SPEED if keys[pygame.K_a] else 0.0) - (cfg.MANUAL_V_SPEED if keys[pygame.K_d] else 0.0)
+        rot_l = keys[pygame.K_q] or keys[pygame.K_LEFT]
+        rot_r = keys[pygame.K_e] or keys[pygame.K_RIGHT]
+        w_cmd = (cfg.MANUAL_W_SPEED if rot_l else 0.0) - (cfg.MANUAL_W_SPEED if rot_r else 0.0)
+        return vx_cmd, vy_cmd, w_cmd
     left = keys[pygame.K_a] or keys[pygame.K_LEFT]
     right = keys[pygame.K_d] or keys[pygame.K_RIGHT]
     v_cmd = (cfg.MANUAL_V_SPEED if fwd else 0.0) if not (fwd and rev) else 0.0
@@ -42,25 +50,26 @@ def _read_manual_keyboard() -> tuple:
     return v_cmd, w_cmd
 
 
-def run_stage3() -> None:
+def run_simulation() -> None:
     initial_positions = [p[:2] for p in cfg.FLEET_START_POSES]
     env = RestaurantEnvironment(
         num_initial_customers=0,
         num_initial_walkers=cfg.STAGE1_INITIAL_WALKERS,
         seed=cfg.DEFAULT_ENV_SEED,
         initial_robot_positions=initial_positions,
+        package_a_antijam=True,
     )
-    # Seed 2 realistic dining parties (e.g. 3 + 2 guests) queued neatly behind BAO VE at startup!
-    env.spawn_customer_group(group_size=3, at_entrance=True, robot_positions=initial_positions, enforce_user_limit=False)
-    env.spawn_customer_group(group_size=2, at_entrance=True, robot_positions=initial_positions, enforce_user_limit=False)
     global_costmap = GlobalCostmap(env.width, env.height, env.static_aabbs)
     fleet = FleetManager(env, global_costmap, num_robots=cfg.FLEET_TARGET_ROBOTS, algorithm="A*")
     order_manager = OrderManager()
-    dispatcher = OrderDispatcher(env, fleet, order_manager, auto_chef=False)
+    dispatcher = OrderDispatcher(env, fleet, order_manager, auto_chef=True, auto_sim=True)
     ui: Optional[Stage3PygameUI] = None
 
     try:
         ui = Stage3PygameUI(env)
+        pygame.display.set_caption(
+            "Hội An Restaurant Multi-Robot Simulator — 5 Robot (Vi sai / Omni) | A*/Dijkstra + DWA | Menu & BTL"
+        )
         sim_time = 0.0
         accumulator = 0.0
         toast_expire_time = 0.0
@@ -74,7 +83,11 @@ def run_stage3() -> None:
 
         def switch_planner() -> None:
             alg = fleet.toggle_algorithm(sim_time=sim_time)
-            show_toast(f"Đổi thuật toán 5 robot -> {alg}")
+            show_toast(f"Đổi thuật toán 5 robot -> {alg} + DWA")
+
+        def toggle_mode() -> None:
+            _, msg = fleet.toggle_selected_mode(sim_time=sim_time)
+            show_toast(msg)
 
         def trigger_chef_release() -> None:
             _, msg = order_manager.chef_release_ready_orders(sim_time=sim_time)
@@ -87,17 +100,14 @@ def run_stage3() -> None:
                 extra = f" (đã đẩy {released} đơn sẵn sàng!)" if released > 0 else ""
                 show_toast(f"Auto-Bếp tự gọi robot: BẬT{extra}")
             else:
-                show_toast("Auto-Bếp tự gọi robot: TẮT (Đầu bếp bấm [C])")
+                show_toast("Auto-Bếp tự gọi robot: TẮT (Click Quầy Ra Món hoặc bấm [C])")
 
         def toggle_auto_sim() -> None:
-            show_toast(dispatcher.set_auto_sim(not dispatcher.auto_sim, sim_time=sim_time))
-
-        def trigger_test_overdue() -> None:
-            aged = order_manager.fast_forward_oldest_wait(sim_time=sim_time)
-            if aged is not None:
-                show_toast(f"Test SLA: Đơn #{aged.order_id} ({aged.table_label}) đã chờ >{int(cfg.ORDER_SLA_WARN_S)}s!")
-            else:
-                show_toast("Chưa có đơn đang đợi để test quá hạn!")
+            new_state = not dispatcher.auto_sim
+            msg = dispatcher.set_auto_sim(new_state, sim_time=sim_time)
+            if not new_state:
+                dispatcher.auto_chef = False
+            show_toast(msg)
 
         def select_robot_with_path(idx: int) -> None:
             assert ui is not None
@@ -108,7 +118,8 @@ def run_stage3() -> None:
             else:
                 ag = fleet.select_robot(idx)
                 ui.show_selected_path = True
-                show_toast(f"Chọn {ag.name} ({ag.mode} | Pin {ag.robot.battery_pct:.0f}%) — Hiện quỹ đạo {ag.name}")
+                kind = "Omni 3B" if ag.robot_type == cfg.ROBOT_TYPE_OMNI else "Vi sai"
+                show_toast(f"Chọn {ag.name} ({kind} | {ag.mode} | Pin {ag.robot.battery_pct:.0f}%)")
 
         def toggle_selected_path() -> None:
             assert ui is not None
@@ -116,31 +127,27 @@ def run_stage3() -> None:
             ag = fleet.selected_agent
             show_toast(f"{'Hiện' if ui.show_selected_path else 'Ẩn'} quỹ đạo của {ag.name}")
 
-        def spawn_customer() -> None:
-            _, msg = env.spawn_customer_group(
+        def spawn_mixed_customer() -> None:
+            _, msg = env.spawn_mixed_arrival(
                 at_entrance=True,
                 robot_positions=fleet.get_robot_positions(),
                 enforce_user_limit=True,
             )
             show_toast(msg)
 
-        def spawn_solo_customer() -> None:
-            _, msg = env.spawn_solo_customer(
-                at_entrance=True,
-                robot_positions=fleet.get_robot_positions(),
-                enforce_user_limit=True,
-            )
-            show_toast(msg)
+        def export_btl_report() -> None:
+            nonlocal accumulator
+            try:
+                csv_p, chart_p = export_live_session_report(fleet, order_manager, sim_time=sim_time)
+                accumulator = 0.0
+                show_toast(f"Đã xuất báo cáo BTL: {csv_p.name} & {chart_p.name} -> data/reports/")
+            except OSError as exc:
+                show_toast(f"Lỗi xuất BTL (hãy đóng file CSV/PNG đang mở): {exc}")
 
-        def remove_customer() -> None:
-            if env.remove_customer():
-                seated, walking, _ = env.get_customer_counts()
-                show_toast(f"Bớt 1 khách (còn {seated + walking} khách)")
-            else:
-                show_toast("Không còn khách nào")
-
-        def seed_initial_demo_orders() -> None:
-            """Seed starter kitchen orders from config so the Chef button & VIP queue shine immediately."""
+        def seed_initial_restaurant() -> None:
+            """Seed balanced starter parties + 3 starter kitchen dishes (shows Chef gate & VIP priority right away)."""
+            env.spawn_customer_group(group_size=3, at_entrance=True, robot_positions=fleet.get_robot_positions(), enforce_user_limit=False)
+            env.spawn_customer_group(group_size=2, at_entrance=True, robot_positions=fleet.get_robot_positions(), enforce_user_limit=False)
             labels = []
             for tbl_lbl, menu_idx, cook_s in cfg.STAGE3_STARTER_ORDERS:
                 o = dispatcher.place_table_order(
@@ -150,25 +157,31 @@ def run_stage3() -> None:
                 )
                 o.cook_remaining_s = float(cook_s)
                 labels.append(tbl_lbl)
-            show_toast(f"Bếp đang nấu {len(labels)} đơn khởi động ({', '.join(labels)}) — Chín bấm [C] trên Quầy!")
+            show_toast(f"Bếp đang nấu {len(labels)} đơn khởi động ({', '.join(labels)}) — Click bàn để mở Menu!")
 
         def reset_demo() -> None:
             nonlocal sim_time, accumulator, toast_expire_time
             assert ui is not None
+            saved_types = [a.robot_type for a in fleet.agents]
             sim_time = 0.0
             accumulator = 0.0
             toast_expire_time = 0.0
             ui.paused = False
             ui.show_selected_path = False
+            ui.close_table_menu()
             fleet.reset()
+            for a, rt in zip(fleet.agents, saved_types):
+                a.set_robot_type(rt)
+            fleet.robot_type = cfg.ROBOT_TYPE_OMNI if all(t == cfg.ROBOT_TYPE_OMNI for t in saved_types) else cfg.ROBOT_TYPE_DIFF
             env.reset_people(num_customers=0, num_walkers=cfg.STAGE1_INITIAL_WALKERS, robot_positions=fleet.get_robot_positions())
-            env.spawn_customer_group(group_size=3, at_entrance=True, robot_positions=fleet.get_robot_positions(), enforce_user_limit=False)
-            env.spawn_customer_group(group_size=2, at_entrance=True, robot_positions=fleet.get_robot_positions(), enforce_user_limit=False)
             dispatcher.reset()
+            dispatcher.auto_sim = True
+            dispatcher.auto_chef = True
             ui.invalidate_map_cache()
-            seed_initial_demo_orders()
+            seed_initial_restaurant()
 
-        seed_initial_demo_orders()
+        seed_initial_restaurant()
+        ui.open_setup_modal()
 
         while running:
             frame_dt = min(ui.clock.tick(cfg.TARGET_FPS) / 1000.0, cfg.MAX_FRAME_DT)
@@ -177,9 +190,68 @@ def run_stage3() -> None:
             for event in pygame.event.get():
                 if event.type == pygame.QUIT:
                     running = False
+                elif event.type == pygame.VIDEORESIZE:
+                    ui.handle_resize(event.w, event.h)
+                elif ui.setup_modal_open:
+                    if event.type == pygame.KEYDOWN:
+                        if event.key == pygame.K_ESCAPE:
+                            running = False
+                        elif event.key == pygame.K_F11:
+                            ui.toggle_fullscreen()
+                        elif event.key in (pygame.K_RETURN, pygame.K_KP_ENTER, pygame.K_SPACE):
+                            ui.close_setup_modal()
+                            omni_n = sum(1 for a in fleet.agents if a.robot_type == cfg.ROBOT_TYPE_OMNI)
+                            show_toast(
+                                f"Bắt đầu: {omni_n} Omni 3B + {len(fleet.agents) - omni_n} Vi sai | Click bàn mở Menu!"
+                            )
+                        elif event.key in (pygame.K_1, pygame.K_2, pygame.K_3, pygame.K_4, pygame.K_5):
+                            idx_t = event.key - pygame.K_1
+                            ag_t = fleet.agents[idx_t]
+                            nxt_t = cfg.ROBOT_TYPE_OMNI if ag_t.robot_type == cfg.ROBOT_TYPE_DIFF else cfg.ROBOT_TYPE_DIFF
+                            ag_t.set_robot_type(nxt_t)
+                            fleet.robot_type = (
+                                cfg.ROBOT_TYPE_OMNI
+                                if all(a.robot_type == cfg.ROBOT_TYPE_OMNI for a in fleet.agents)
+                                else cfg.ROBOT_TYPE_DIFF
+                            )
+                    elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
+                        res_m = ui.handle_setup_modal_click(event.pos, fleet, sim_time=sim_time)
+                        if res_m == "start":
+                            omni_n = sum(1 for a in fleet.agents if a.robot_type == cfg.ROBOT_TYPE_OMNI)
+                            show_toast(
+                                f"Bắt đầu: {omni_n} Omni 3B + {len(fleet.agents) - omni_n} Vi sai | Click bàn mở Menu!"
+                            )
+                        elif res_m:
+                            show_toast(res_m)
+                    continue
+                elif event.type == pygame.MOUSEWHEEL:
+                    factor = 1.15 if event.y > 0 else (1.0 / 1.15)
+                    z = ui.adjust_map_zoom(factor, pygame.mouse.get_pos())
+                    show_toast(f"Thu phóng bản đồ: {z:.2f}x (Kéo chuột phải để dịch | [Z] về 100%)")
+                elif event.type == pygame.MOUSEBUTTONDOWN and event.button in (2, 3):
+                    ui.start_pan(event.pos)
+                elif event.type == pygame.MOUSEBUTTONUP and event.button in (2, 3):
+                    ui.end_pan()
+                elif event.type == pygame.MOUSEMOTION:
+                    ui.update_pan(event.pos)
                 elif event.type == pygame.KEYDOWN:
                     if event.key == pygame.K_ESCAPE:
-                        running = False
+                        if ui.active_menu_table is not None:
+                            ui.close_table_menu()
+                        else:
+                            running = False
+                    elif event.key == pygame.K_F11:
+                        fs = ui.toggle_fullscreen()
+                        show_toast("Toàn màn hình ([F11] để thoát)" if fs else "Cửa sổ linh hoạt (kéo viền để chỉnh cỡ)")
+                    elif event.key == pygame.K_z:
+                        ui.reset_map_zoom()
+                        show_toast("Đặt lại thu phóng bản đồ: 100% (1.00x)")
+                    elif event.key == pygame.K_RIGHTBRACKET:
+                        z = ui.adjust_map_zoom(1.15, pygame.mouse.get_pos())
+                        show_toast(f"Phóng to bản đồ: {z:.2f}x ([Z] đặt lại 100%)")
+                    elif event.key == pygame.K_LEFTBRACKET:
+                        z = ui.adjust_map_zoom(1.0 / 1.15, pygame.mouse.get_pos())
+                        show_toast(f"Thu nhỏ bản đồ: {z:.2f}x ([Z] đặt lại 100%)")
                     elif event.key in (pygame.K_1, pygame.K_2, pygame.K_3, pygame.K_4, pygame.K_5):
                         select_robot_with_path(event.key - pygame.K_1)
                     elif event.key in (pygame.K_KP1, pygame.K_KP2, pygame.K_KP3, pygame.K_KP4, pygame.K_KP5):
@@ -187,9 +259,7 @@ def run_stage3() -> None:
                     elif event.key == pygame.K_v:
                         toggle_selected_path()
                     elif event.key == pygame.K_TAB:
-                        ag = fleet.selected_agent
-                        new_m = ag.toggle_mode(sim_time=sim_time)
-                        show_toast(f"{ag.name} -> Mode {new_m}" + (" (WASD / Mũi tên)" if new_m == "MANUAL" else ""))
+                        toggle_mode()
                     elif event.key == pygame.K_c:
                         trigger_chef_release()
                     elif event.key == pygame.K_f:
@@ -198,16 +268,14 @@ def run_stage3() -> None:
                         toggle_auto_sim()
                     elif event.key == pygame.K_g:
                         switch_planner()
+                    elif event.key == pygame.K_e and fleet.selected_agent.mode != "MANUAL":
+                        export_btl_report()
                     elif event.key in (pygame.K_p, pygame.K_PLUS, pygame.K_EQUALS, pygame.K_KP_PLUS):
-                        spawn_customer()
-                    elif event.key == pygame.K_o:
-                        spawn_solo_customer()
-                    elif event.key in (pygame.K_MINUS, pygame.K_KP_MINUS):
-                        remove_customer()
-                    elif event.key == pygame.K_b:
-                        show_toast(fleet.selected_agent.trigger_test_low_battery(sim_time=sim_time))
+                        spawn_mixed_customer()
                     elif event.key == pygame.K_t:
-                        trigger_test_overdue()
+                        aged = order_manager.fast_forward_oldest_wait(sim_time=sim_time)
+                        if aged is not None:
+                            show_toast(f"Test SLA: Đơn #{aged.order_id} ({aged.table_label}) chờ >{int(cfg.ORDER_SLA_WARN_S)}s!")
                     elif event.key == pygame.K_l:
                         ui.show_lidar = not ui.show_lidar
                     elif event.key == pygame.K_m:
@@ -216,13 +284,31 @@ def run_stage3() -> None:
                         ui.paused = not ui.paused
                     elif event.key == pygame.K_r:
                         reset_demo()
+                    elif event.key in (pygame.K_w, pygame.K_a, pygame.K_s, pygame.K_d, pygame.K_UP, pygame.K_DOWN, pygame.K_LEFT, pygame.K_RIGHT):
+                        if fleet.selected_agent.mode == "AUTO":
+                            show_toast(f"{fleet.selected_agent.name} đang ở AUTO — Bấm [Tab] hoặc nút AUTO để lái tay (MANUAL)!")
                 elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
-                    # 1a. Check on-map Pass Counter Chef Button FIRST!
+                    # 1a. Check Floating On-Table Menu Popup FIRST if open!
+                    prev_menu_lbl = ui.active_menu_table.label if ui.active_menu_table is not None else None
+                    if ui.active_menu_table is not None:
+                        act, tbl_m, item_m = ui.handle_table_menu_click(event.pos)
+                        if act == "order" and tbl_m is not None and item_m is not None:
+                            order = dispatcher.place_table_order(tbl_m, item_m, sim_time=sim_time)
+                            vip_tag = " [VIP ƯU TIÊN]" if tbl_m.is_vip else ""
+                            show_toast(
+                                f"Đơn #{order.order_id}: {tbl_m.label}{vip_tag} gọi {item_m.name} "
+                                f"({format_vnd(item_m.price_vnd)}, nấu {item_m.cook_time_s:.0f}s)"
+                            )
+                            continue
+                        if act in ("close", "inside"):
+                            continue
+
+                    # 1b. Check On-Map Pass Counter Chef Button!
                     if ui.hit_test_chef_button(event.pos):
                         trigger_chef_release()
                         continue
 
-                    # 1b. Check right-dashboard UI buttons
+                    # 1c. Check Right-Dashboard UI Buttons
                     btn_key = ui.hit_test_button(event.pos)
                     if btn_key is not None:
                         if btn_key.startswith("select_r"):
@@ -230,23 +316,11 @@ def run_stage3() -> None:
                         elif btn_key == "toggle_planner":
                             switch_planner()
                         elif btn_key == "toggle_mode":
-                            ag = fleet.selected_agent
-                            new_m = ag.toggle_mode(sim_time=sim_time)
-                            show_toast(f"{ag.name} -> Mode {new_m}" + (" (WASD / Mũi tên)" if new_m == "MANUAL" else ""))
-                        elif btn_key == "chef_release":
-                            trigger_chef_release()
-                        elif btn_key == "toggle_autochef":
-                            toggle_auto_chef()
+                            toggle_mode()
                         elif btn_key == "toggle_autosim":
                             toggle_auto_sim()
                         elif btn_key == "add_customer":
-                            spawn_customer()
-                        elif btn_key == "add_solo":
-                            spawn_solo_customer()
-                        elif btn_key == "rem_customer":
-                            remove_customer()
-                        elif btn_key == "test_low_batt":
-                            show_toast(fleet.selected_agent.trigger_test_low_battery(sim_time=sim_time))
+                            spawn_mixed_customer()
                         elif btn_key == "go_charge":
                             _, msg = fleet.selected_agent.send_to_charge(sim_time=sim_time)
                             show_toast(msg)
@@ -256,16 +330,12 @@ def run_stage3() -> None:
                             ui.show_lidar = not ui.show_lidar
                         elif btn_key == "toggle_map":
                             ui.toggle_map_overlay()
+                        elif btn_key == "export_report":
+                            export_btl_report()
                         elif btn_key == "reset":
                             reset_demo()
-                        elif btn_key.startswith("menu_"):
-                            ui.selected_menu_idx = int(btn_key.split("_")[1])
-                            it = ui.selected_menu_item
-                            show_toast(f"Chọn món [{it.code}] {it.name} ({it.cook_time_s:.0f}s | {format_vnd(it.price_vnd)})")
-                        elif btn_key == "test_overdue":
-                            trigger_test_overdue()
                     else:
-                        # 1c. Map click: Robot selection -> Table order placement -> Direct point nav
+                        # 1d. Map Click: Robot selection -> Open Table Menu Popup -> Direct Point Nav
                         world_pt = ui.screen_to_world(*event.pos)
                         if world_pt is not None:
                             hit_r = fleet.hit_test_robot(*world_pt)
@@ -274,29 +344,37 @@ def run_stage3() -> None:
                             else:
                                 tbl = env.find_table_at_point(*world_pt)
                                 if tbl is not None:
-                                    it = ui.selected_menu_item
-                                    order = dispatcher.place_table_order(tbl, it, sim_time=sim_time)
-                                    vip_tag = " [VIP ƯU TIÊN]" if tbl.is_vip else ""
-                                    show_toast(
-                                        f"Đơn #{order.order_id}: Bàn {tbl.label}{vip_tag} gọi {it.name} "
-                                        f"({format_vnd(it.price_vnd)}, nấu {it.cook_time_s:.0f}s)"
-                                    )
-                                else:
+                                    # Clicking a different table opens its popup menu right beside it!
+                                    if tbl.label != prev_menu_lbl:
+                                        ui.open_table_menu(tbl)
+                                        show_toast(f"Mở Menu bàn {tbl.label} — Click món muốn gọi!")
+                                elif prev_menu_lbl is None:
+                                    # Only navigate to floor click when NOT dismissing an open Table Menu Popup!
                                     ag = fleet.selected_agent
                                     if ag.mode == "MANUAL":
-                                        show_toast(f"{ag.name} đang ở MANUAL — nhấn [Tab] về AUTO để click đích")
+                                        show_toast(f"{ag.name} đang ở MANUAL — bấm [Tab] về AUTO để click đích")
                                     else:
                                         _, msg = ag.send_to_point(world_pt, sim_time=sim_time)
                                         show_toast(msg)
 
             # 2. Fixed-Timestep Simulation Update (DT = 0.05 s)
-            if not ui.paused:
-                manual_cmd = _read_manual_keyboard() if fleet.selected_agent.mode == "MANUAL" else (0.0, 0.0)
+            if not ui.paused and not ui.setup_modal_open:
+                sel_is_omni = (fleet.selected_agent.robot_type == cfg.ROBOT_TYPE_OMNI)
+                manual_cmd = (
+                    _read_manual_keyboard(is_omni=sel_is_omni)
+                    if fleet.selected_agent.mode == "MANUAL"
+                    else ((0.0, 0.0, 0.0) if sel_is_omni else (0.0, 0.0))
+                )
                 accumulator += frame_dt
                 while accumulator >= cfg.DT:
                     accumulator -= cfg.DT
                     sim_time += cfg.DT
-                    ev_fleet = fleet.step(cfg.DT, sim_time, manual_cmd=manual_cmd)
+                    ev_fleet = fleet.step(
+                        cfg.DT,
+                        sim_time,
+                        manual_cmd=manual_cmd,
+                        pending_orders=len(order_manager.get_queued_orders()),
+                    )
                     ev_disp = dispatcher.step(cfg.DT, sim_time)
                     ev_msg = ev_disp if ev_disp else ev_fleet
                     if ev_msg:
@@ -304,7 +382,7 @@ def run_stage3() -> None:
                     elif ui.toast_message and sim_time >= toast_expire_time:
                         ui.toast_message = ""
 
-            # 3. Render Stage 3 Complete Restaurant Frame
+            # 3. Render Complete Hoi An Restaurant Frame
             ui.render_stage3(
                 fleet, order_manager, dispatcher.auto_chef, sim_time, fps=ui.clock.get_fps(), auto_sim=dispatcher.auto_sim
             )
@@ -315,6 +393,10 @@ def run_stage3() -> None:
             ui.quit()
 
 
+# Backward-compatible alias
+run_stage3 = run_simulation
+
+
 if __name__ == "__main__":
-    run_stage3()
+    run_simulation()
     sys.exit(0)

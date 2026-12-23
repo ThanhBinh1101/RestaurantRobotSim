@@ -1,17 +1,20 @@
 """
-kinematics.py — 2D Differential Drive Robot Kinematics & Energy Model.
+kinematics.py — 2D Differential Drive & 3-Wheel Omni-Directional Robot Kinematics & Energy Models.
 
-Strictly follows the HCMUTE Mobile Robotics course conventions
-(`Kinematics of 2D differential Robot.pdf`, `Robot.py` in BTH1–BTH5):
-  - Right-handed world frame R_0 = (O_0, x_0, y_0) in meters
-  - Robot forward axis +x_R, heading theta in [-pi, pi)
-  - Forward kinematics:  v = (v_l + v_r) / 2,   omega = (v_r - v_l) / L
-  - Inverse kinematics:  v_l = v - omega * L/2, v_r = v + omega * L/2
-  - Non-holonomic constraint: x_dot * sin(theta) - y_dot * cos(theta) = 0
-  - Discrete Euler update:
-        x_{k+1} = x_k + v * cos(theta_k) * dt
-        y_{k+1} = y_k + v * sin(theta_k) * dt
-        theta_{k+1} = normalize_angle(theta_k + omega * dt)
+Strictly follows the HCMUTE Mobile Robotics course conventions:
+  1. 2D Differential Drive (`Kinematics of 2D differential Robot.pdf`, `Robot.py` BTH1–BTH5):
+     - Forward kinematics:  v = (v_l + v_r) / 2,   omega = (v_r - v_l) / L
+     - Inverse kinematics:  v_l = v - omega * L/2, v_r = v + omega * L/2
+     - Non-holonomic constraint: x_dot * sin(theta) - y_dot * cos(theta) = 0
+  2. 3-Wheel Symmetric Omni-Directional Robot (`Kinematics of Omni Robot.pdf`, Eq. 1–6):
+     - 3 wheels spaced 120 deg at distance d from center O_R, linear wheel speeds v_1, v_2, v_3:
+       Robot frame R_R:
+           v_xR  = -0.5 * v_1 - 0.5 * v_2 + v_3
+           v_yR  = (sqrt(3)/2) * v_1 - (sqrt(3)/2) * v_2
+           omega = (v_1 + v_2 + v_3) / d
+       World frame R_0 (Eq. 5–6):
+           [v_x, v_y, omega]^T = J(theta) * [v_1, v_2, v_3]^T
+           [v_1, v_2, v_3]^T   = J(theta)^(-1) * [v_x, v_y, omega]^T
 """
 
 from dataclasses import dataclass, field
@@ -96,8 +99,10 @@ class DifferentialRobot:
     v_r: float = 0.0
     v: float = 0.0
     omega: float = 0.0
+    robot_type: str = cfg.ROBOT_TYPE_DIFF
 
     battery_pct: float = cfg.BATTERY_MAX
+    total_battery_consumed_pct: float = 0.0
     carrying_food: bool = False
     is_charging: bool = False
 
@@ -107,6 +112,22 @@ class DifferentialRobot:
     def __post_init__(self) -> None:
         self.theta = normalize_angle(self.theta)
         self.trail.append((self.x, self.y))
+
+    @property
+    def vx_r(self) -> float:
+        return float(self.v)
+
+    @property
+    def vy_r(self) -> float:
+        return 0.0
+
+    @property
+    def vx_w(self) -> float:
+        return float(self.v * math.cos(self.theta))
+
+    @property
+    def vy_w(self) -> float:
+        return float(self.v * math.sin(self.theta))
 
     @property
     def pose(self) -> Tuple[float, float, float]:
@@ -198,7 +219,10 @@ class DifferentialRobot:
                 + cfg.BATTERY_MOTION_W_DRAIN * abs(self.omega)
                 + (cfg.BATTERY_CARRY_DRAIN if self.carrying_food else 0.0)
             )
-            self.battery_pct = max(0.0, self.battery_pct - drain * dt)
+            drain_step = drain * dt
+            actual_used = min(self.battery_pct, drain_step)
+            self.total_battery_consumed_pct += actual_used
+            self.battery_pct = max(0.0, self.battery_pct - drain_step)
 
     def stop(self) -> None:
         self.v_l = 0.0
@@ -212,6 +236,7 @@ class DifferentialRobot:
         self.theta = normalize_angle(theta)
         self.stop()
         self.battery_pct = cfg.BATTERY_MAX
+        self.total_battery_consumed_pct = 0.0
         self.carrying_food = False
         self.is_charging = False
         self.trail = [(self.x, self.y)]
@@ -224,3 +249,246 @@ class DifferentialRobot:
         c, s = math.cos(self.theta), math.sin(self.theta)
         rot = np.array([[c, -s], [s, c]], dtype=np.float64)
         return (rot @ local.T).T + np.array([self.x, self.y], dtype=np.float64)
+
+
+# ===========================================================================
+# 3-Wheel Symmetric Omni-Directional Robot (`Kinematics of Omni Robot.pdf`)
+# ===========================================================================
+_SQRT3_HALF: float = 0.5 * math.sqrt(3.0)
+_INV_SQRT3: float = 1.0 / math.sqrt(3.0)
+
+
+def omni_jacobian(theta: float, d: float = cfg.OMNI_WHEEL_DIST) -> np.ndarray:
+    """
+    Exact 3x3 world-frame forward kinematic Jacobian J(theta) from `Kinematics of Omni Robot.pdf` Eq. (5):
+        [vx, vy, omega]^T_{/R0} = J(theta) @ [v1, v2, v3]^T
+    """
+    c, s = math.cos(theta), math.sin(theta)
+    inv_d = 1.0 / float(d)
+    return np.array(
+        [
+            [-0.5 * c - _SQRT3_HALF * s, -0.5 * c + _SQRT3_HALF * s, c],
+            [-0.5 * s + _SQRT3_HALF * c, -0.5 * s - _SQRT3_HALF * c, s],
+            [inv_d, inv_d, inv_d],
+        ],
+        dtype=np.float64,
+    )
+
+
+def omni_forward_kinematics_robot(
+    v1: float, v2: float, v3: float, d: float = cfg.OMNI_WHEEL_DIST
+) -> Tuple[float, float, float]:
+    """Forward kinematics in robot frame R_R (Eq. 3, corrected omega = (v1+v2+v3)/d)."""
+    vx_r = -0.5 * v1 - 0.5 * v2 + v3
+    vy_r = _SQRT3_HALF * v1 - _SQRT3_HALF * v2
+    omega = (v1 + v2 + v3) / float(d)
+    return float(vx_r), float(vy_r), float(omega)
+
+
+def omni_forward_kinematics_world(
+    v1: float, v2: float, v3: float, theta: float, d: float = cfg.OMNI_WHEEL_DIST
+) -> Tuple[float, float, float]:
+    """Forward kinematics in world frame R_0 via R_0R(theta) (Eq. 4–5)."""
+    vx_r, vy_r, omega = omni_forward_kinematics_robot(v1, v2, v3, d)
+    c, s = math.cos(theta), math.sin(theta)
+    vx = vx_r * c - vy_r * s
+    vy = vx_r * s + vy_r * c
+    return float(vx), float(vy), float(omega)
+
+
+def omni_inverse_kinematics_robot(
+    vx_r: float, vy_r: float, omega: float, d: float = cfg.OMNI_WHEEL_DIST
+) -> Tuple[float, float, float]:
+    """Closed-form exact inverse kinematics in robot frame R_R: [v1, v2, v3]^T = J_R^(-1) [vx_r, vy_r, omega]^T."""
+    rot_term = (float(d) / 3.0) * omega
+    v1 = (-vx_r / 3.0) + (_INV_SQRT3 * vy_r) + rot_term
+    v2 = (-vx_r / 3.0) - (_INV_SQRT3 * vy_r) + rot_term
+    v3 = (2.0 * vx_r / 3.0) + rot_term
+    return float(v1), float(v2), float(v3)
+
+
+def omni_inverse_kinematics_world(
+    vx: float, vy: float, omega: float, theta: float, d: float = cfg.OMNI_WHEEL_DIST
+) -> Tuple[float, float, float]:
+    """Exact world-frame inverse kinematics (Eq. 6): [v1, v2, v3]^T = J(theta)^(-1) [vx, vy, omega]^T."""
+    c, s = math.cos(theta), math.sin(theta)
+    vx_r = vx * c + vy * s
+    vy_r = -vx * s + vy * c
+    return omni_inverse_kinematics_robot(vx_r, vy_r, omega, d)
+
+
+@dataclass
+class OmniRobot:
+    """
+    Holonomic 3-Wheel Symmetric Omni-Directional Robot (`Kinematics of Omni Robot.pdf`).
+    Duck-type compatible with `DifferentialRobot` (same radius 0.35 m, battery & trail API)
+    while supporting omnidirectional translation (vx_r, vy_r) + independent yaw omega.
+    """
+
+    x: float = cfg.STAGE1_ROBOT_START[0]
+    y: float = cfg.STAGE1_ROBOT_START[1]
+    theta: float = cfg.STAGE1_ROBOT_START[2]
+    wheel_dist: float = cfg.OMNI_WHEEL_DIST
+    radius: float = cfg.ROBOT_RADIUS
+    wheelbase: float = cfg.ROBOT_WHEELBASE  # kept for common inspection API
+
+    v1: float = 0.0
+    v2: float = 0.0
+    v3: float = 0.0
+    vx_r: float = 0.0
+    vy_r: float = 0.0
+    v: float = 0.0          # translational speed norm ||(vx_r, vy_r)|| (m/s)
+    omega: float = 0.0
+    v_l: float = 0.0        # compatibility mirror
+    v_r: float = 0.0        # compatibility mirror
+    robot_type: str = cfg.ROBOT_TYPE_OMNI
+
+    battery_pct: float = cfg.BATTERY_MAX
+    total_battery_consumed_pct: float = 0.0
+    carrying_food: bool = False
+    is_charging: bool = False
+
+    trail: List[Tuple[float, float]] = field(default_factory=list)
+    max_trail_len: int = cfg.ROBOT_TRAIL_MAX_LEN
+
+    def __post_init__(self) -> None:
+        self.theta = normalize_angle(self.theta)
+        self.trail.append((self.x, self.y))
+
+    @property
+    def pose(self) -> Tuple[float, float, float]:
+        return (self.x, self.y, self.theta)
+
+    @property
+    def position(self) -> Tuple[float, float]:
+        return (self.x, self.y)
+
+    @property
+    def vx_w(self) -> float:
+        return float(self.vx_r * math.cos(self.theta) - self.vy_r * math.sin(self.theta))
+
+    @property
+    def vy_w(self) -> float:
+        return float(self.vx_r * math.sin(self.theta) + self.vy_r * math.cos(self.theta))
+
+    def set_velocity_omni(
+        self,
+        vx_r_cmd: float,
+        vy_r_cmd: float,
+        omega_cmd: float,
+        dt: Optional[float] = None,
+    ) -> Tuple[float, float, float]:
+        """
+        Command robot-frame holonomic velocity (vx_r, vy_r, omega) via exact inverse kinematics
+        with 1-step acceleration-ball slew limits and physical omni-wheel speed bounds.
+        """
+        vx_t = float(vx_r_cmd)
+        vy_t = float(vy_r_cmd)
+        spd_t = math.hypot(vx_t, vy_t)
+        if spd_t > cfg.OMNI_MAX_SPEED:
+            scale = cfg.OMNI_MAX_SPEED / spd_t
+            vx_t *= scale
+            vy_t *= scale
+        w_t = float(np.clip(omega_cmd, -cfg.OMNI_MAX_YAW_RATE, cfg.OMNI_MAX_YAW_RATE))
+
+        if dt is not None and dt > 0.0:
+            dv_max = cfg.OMNI_MAX_ACCEL * dt
+            dw_max = cfg.OMNI_MAX_DYAW_RATE * dt
+            dvx = vx_t - self.vx_r
+            dvy = vy_t - self.vy_r
+            dnorm = math.hypot(dvx, dvy)
+            if dnorm > dv_max and dnorm > 1e-12:
+                sc = dv_max / dnorm
+                vx_t = self.vx_r + dvx * sc
+                vy_t = self.vy_r + dvy * sc
+            w_t = float(np.clip(w_t, self.omega - dw_max, self.omega + dw_max))
+
+            # Convex projection onto per-wheel actuator limits preserves 1-step accel ball!
+            w0 = omni_inverse_kinematics_robot(self.vx_r, self.vy_r, self.omega, self.wheel_dist)
+            wt = omni_inverse_kinematics_robot(vx_t, vy_t, w_t, self.wheel_dist)
+            lam = 1.0
+            max_w = cfg.OMNI_MAX_WHEEL_SPEED
+            for u0, ut in zip(w0, wt):
+                du = ut - u0
+                if ut > max_w and du > 1e-12:
+                    lam = min(lam, max(0.0, (max_w - u0) / du))
+                elif ut < -max_w and du < -1e-12:
+                    lam = min(lam, max(0.0, (-max_w - u0) / du))
+            vx_t = self.vx_r + lam * (vx_t - self.vx_r)
+            vy_t = self.vy_r + lam * (vy_t - self.vy_r)
+            w_t = self.omega + lam * (w_t - self.omega)
+
+        v1, v2, v3 = omni_inverse_kinematics_robot(vx_t, vy_t, w_t, self.wheel_dist)
+        peak = max(abs(v1), abs(v2), abs(v3))
+        if peak > cfg.OMNI_MAX_WHEEL_SPEED and peak > 1e-12:
+            sc = cfg.OMNI_MAX_WHEEL_SPEED / peak
+            v1, v2, v3 = v1 * sc, v2 * sc, v3 * sc
+        self.v1, self.v2, self.v3 = float(v1), float(v2), float(v3)
+        self.vx_r, self.vy_r, self.omega = omni_forward_kinematics_robot(self.v1, self.v2, self.v3, self.wheel_dist)
+        self.v = float(math.hypot(self.vx_r, self.vy_r))
+        return self.v1, self.v2, self.v3
+
+    def set_velocity_vw(
+        self,
+        v_cmd: float,
+        omega_cmd: float,
+        dt: Optional[float] = None,
+    ) -> Tuple[float, float]:
+        """Backward-compatible wrapper commanding pure forward/reverse (vx_r=v_cmd, vy_r=0)."""
+        self.set_velocity_omni(v_cmd, 0.0, omega_cmd, dt=dt)
+        return self.v1, self.v2
+
+    def step(self, dt: float) -> Tuple[float, float, float]:
+        """Advance Omni robot pose by dt using exact world-frame forward kinematics (Eq. 4–5)."""
+        self.vx_r, self.vy_r, self.omega = omni_forward_kinematics_robot(self.v1, self.v2, self.v3, self.wheel_dist)
+        self.v = float(math.hypot(self.vx_r, self.vy_r))
+        if self.battery_pct <= 0.0 and not self.is_charging:
+            self.set_velocity_omni(0.0, 0.0, 0.0, dt=dt)
+
+        vx_w, vy_w, omega = omni_forward_kinematics_world(self.v1, self.v2, self.v3, self.theta, self.wheel_dist)
+        dx = vx_w * dt
+        dy = vy_w * dt
+        dtheta = omega * dt
+
+        self.x += dx
+        self.y += dy
+        self.theta = normalize_angle(self.theta + dtheta)
+
+        self._update_battery(dt)
+
+        if not self.trail or math.hypot(self.x - self.trail[-1][0], self.y - self.trail[-1][1]) >= cfg.ROBOT_TRAIL_MIN_STEP:
+            self.trail.append((self.x, self.y))
+            if len(self.trail) > self.max_trail_len:
+                self.trail.pop(0)
+
+        return dx, dy, dtheta
+
+    def _update_battery(self, dt: float) -> None:
+        if self.is_charging:
+            self.battery_pct = min(cfg.BATTERY_MAX, self.battery_pct + cfg.BATTERY_CHARGE_RATE * dt)
+        else:
+            drain = (
+                cfg.BATTERY_IDLE_DRAIN
+                + cfg.BATTERY_MOTION_V_DRAIN * self.v
+                + cfg.BATTERY_MOTION_W_DRAIN * abs(self.omega)
+                + (cfg.BATTERY_CARRY_DRAIN if self.carrying_food else 0.0)
+            )
+            drain_step = drain * dt
+            actual_used = min(self.battery_pct, drain_step)
+            self.total_battery_consumed_pct += actual_used
+            self.battery_pct = max(0.0, self.battery_pct - drain_step)
+
+    def stop(self) -> None:
+        self.v1 = self.v2 = self.v3 = 0.0
+        self.vx_r = self.vy_r = self.v = self.omega = 0.0
+
+    def reset(self, x: float, y: float, theta: float = 0.0) -> None:
+        self.x = float(x)
+        self.y = float(y)
+        self.theta = normalize_angle(theta)
+        self.stop()
+        self.battery_pct = cfg.BATTERY_MAX
+        self.total_battery_consumed_pct = 0.0
+        self.carrying_food = False
+        self.is_charging = False
+        self.trail = [(self.x, self.y)]

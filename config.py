@@ -52,6 +52,20 @@ ROBOT_MAX_YAW_RATE: float = 2.20    # rad/s
 ROBOT_MAX_ACCEL: float = 2.00       # m/s^2
 ROBOT_MAX_DYAW_RATE: float = 5.50   # rad/s^2
 
+# 3-Wheel Symmetric Omni-Directional Robot (Course `Kinematics of Omni Robot.pdf`, 120-deg wheels)
+ROBOT_TYPE_DIFF: str = "DIFF"
+ROBOT_TYPE_OMNI: str = "OMNI"
+OMNI_WHEEL_DIST: float = 0.24       # d = O_R A_1 = O_R A_2 = O_R A_3 (m), fits strictly inside r = 0.35 m
+OMNI_WHEEL_LENGTH: float = 0.12     # m (drawn tangent to 120-deg wheel mounts)
+OMNI_WHEEL_WIDTH: float = 0.06      # m
+OMNI_MAX_SPEED: float = 1.25        # m/s (holonomic translational speed norm ||v_R|| <= v_max)
+OMNI_MAX_ACCEL: float = 2.00        # m/s^2 (1-step acceleration ball ||dv_R|| <= a_max * dt)
+OMNI_MAX_YAW_RATE: float = 2.20     # rad/s
+OMNI_MAX_DYAW_RATE: float = 5.50    # rad/s^2
+OMNI_MAX_WHEEL_SPEED: float = 1.65  # m/s per omni wheel (v1, v2, v3)
+OMNI_DWA_SPEED_SAMPLES: Tuple[float, ...] = (0.0, 0.45, 0.85, 1.25)
+OMNI_DWA_DIR_ANGLES_DEG: Tuple[float, ...] = (0.0, 22.0, -22.0, 45.0, -45.0, 72.0, -72.0, 95.0, -95.0, 130.0, -130.0, 180.0)
+
 # ---------------------------------------------------------------------------
 # 3. Battery & Energy Model
 # ---------------------------------------------------------------------------
@@ -66,6 +80,18 @@ BATTERY_MOTION_V_DRAIN: float = 0.35
 BATTERY_MOTION_W_DRAIN: float = 0.10
 BATTERY_CARRY_DRAIN: float = 0.12
 BATTERY_CHARGE_RATE: float = 12.0
+
+# Package A v2: 4-Layer Smart Battery Safety & Proactive Staggered Charging (never die mid-return!)
+SMART_BATTERY_LOW_WARN: float = 32.0            # %: early auto-charge return threshold
+SMART_BATTERY_CRITICAL: float = 22.0            # %: base emergency P5 priority + nearest-free dock rescue!
+SMART_BATTERY_POST_SERVE_CHARGE: float = 36.0   # %: head straight to charge after completing a delivery
+SMART_BATTERY_PROACTIVE_IDLE_PCT: float = 48.0  # %: staggered top-up when idle/returning if >=2 healthy peers exist
+SMART_BATTERY_MIN_DISPATCH_PCT: float = 34.0    # %: minimum battery floor to accept any new order
+SMART_BATTERY_RESERVE_MARGIN_PCT: float = 20.0  # %: safety reserve kept above estimated round-trip consumption
+SMART_BATTERY_EST_PCT_PER_M: float = 0.85       # %/m: conservative crowded-hall consumption factor
+SMART_BATTERY_PEAK_RESUME_PCT: float = 68.0     # %: minimum charge before peak-hour urgent assist resume
+SMART_BATTERY_HIGHLOAD_RESUME_PCT: float = 58.0 # %: load-adaptive assist threshold when >=4 orders are queued!
+SMART_BATTERY_HIGHLOAD_ORDER_THRESH: int = 4    # >=4 queued orders -> pause proactive 48% charging to maximize fleet!
 
 # ---------------------------------------------------------------------------
 # 4. LiDAR 2D Sensor & Occupancy Grid Mapping (Course Ch. 3.1 / BTH4)
@@ -112,21 +138,21 @@ DWA_DYNAMIC_SAFETY_MARGIN: float = 0.16
 # Soft LiDAR Traffic-Congestion Costmap (admissible >= 0 traversal penalties for A*/Dijkstra replanning)
 LOCAL_CONGESTION_FRESH_TTL: float = 0.80    # s: active dynamic hits discourage crowded aisles
 LOCAL_CONGESTION_FADE_TTL: float = 1.35     # s: short fading wake penalty (zero ghost-wall seals!)
-LOCAL_CONGESTION_FRESH_COST: float = 2.8    # +2.8x cost around fresh hits -> takes parallel aisle without 15m ping-pong!
+LOCAL_CONGESTION_FRESH_COST: float = 1.4    # +1.4x gentle crowd cost (avoids B7 N/S ping-pong oscillation!)
 LOCAL_CONGESTION_FADE_COST: float = 0.6     # +0.6x gentle wake cost
 LOCAL_PERSISTENT_BLOCK_TICKS: int = 28      # 1.40 s stationary dynamic hits -> hard-blocked (moving traffic stays soft!)
 
 # ---------------------------------------------------------------------------
 # 6. Lookahead, DWA Local Planner & Re-planning Parameters
 # ---------------------------------------------------------------------------
-LOOKAHEAD_DIST: float = 1.20
+LOOKAHEAD_DIST: float = 1.35
 LOOKAHEAD_SEARCH_BACK: int = 2
 LOOKAHEAD_SEARCH_AHEAD: int = 25
 GOAL_TOLERANCE: float = 0.30
-GOAL_SLOWDOWN_DIST: float = 1.15
-GOAL_SLOWDOWN_MIN_V: float = 0.30
+GOAL_SLOWDOWN_DIST: float = 1.10
+GOAL_SLOWDOWN_MIN_V: float = 0.32
 
-DWA_PREDICT_TIME: float = 1.50
+DWA_PREDICT_TIME: float = 1.05      # 1.25 m/s * 1.05s = 1.31m <= LOOKAHEAD_DIST (1.35m) -> 0 overshoot, full 1.2m/s cruise!
 DWA_SIM_DT: float = 0.05            # Exact match to physics DT
 DWA_V_SAMPLES: int = 7
 DWA_W_SAMPLES: int = 15
@@ -180,39 +206,89 @@ PEDESTRIAN_STATIC_PAD: float = 0.02
 PEDESTRIAN_SPAWN_CLEAR: float = 0.10
 PEDESTRIAN_ROBOT_SPAWN_GAP: float = 0.95
 PEDESTRIAN_ROBOT_YIELD_GAP: float = 0.48   # Robot avoids first (>0.48m); humans yield only up close
+PEDESTRIAN_STALLED_ROBOT_YIELD_GAP: float = 0.95  # Package A v2: clear 0.48-0.95m dead-zone when robot is slowed/stopped!
+PEDESTRIAN_STALLED_ROBOT_SPEED: float = 0.28      # m/s: robot speed threshold indicating robot cannot bypass alone
 PEDESTRIAN_ROBOT_STOP_GAP: float = 0.10    # Hard anti-overlap stop buffer (m) — humans stop & wait
 PEDESTRIAN_ROBOT_YIELD_GAIN: float = 2.40  # Cooperative lateral + radial sidestep strength
 PEDESTRIAN_PEER_HARD_FACTOR: float = 0.88  # Prevent crowded walking guests overlapping each other
+PEDESTRIAN_SQUEEZE_PEER_FACTOR: float = 0.72  # Package A v3: shoulder-turn squeeze when dissolving a crowd knot!
+PEDESTRIAN_OUTER_RING_RADIUS: float = 2.40    # m: 2-ring crowd dispersion radius around any trapped/slowed robot
 PEDESTRIAN_STALL_REROUTE_S: float = 1.80   # s: crowd-trapped pedestrian detours around jammed robots + people
 PEDESTRIAN_STANDOFF_YIELD_S: float = 0.65  # s: break mutual human-robot ring standoff cooperatively
 GROUP_FOLLOW_SPACING_M: float = 0.70       # m: tidy single-file spacing between group mates
 GROUP_PEEL_OFF_DIST_M: float = 2.20        # m: distance from shared table where followers split to own chairs
 GROUP_STAGGER_LEAVE_S: float = 1.15        # s: staggered stand-up interval so groups exit in tidy column
+GROUP_FOLLOW_STALL_SUSPEND_S: float = 0.80 # s: suspend group-following & revert to A* if blocked around corner
+GROUP_STALL_PROPAGATE_S: float = 0.40      # s: propagate leader stall/robot-yield to ALL group followers immediately!
+GROUP_FOLLOW_SUSPEND_DURATION_S: float = 3.50  # s: cooldown before re-enabling leader-following after corner detour
 HUMAN_ROUTER_GRID_RES: float = 0.20        # Exact grid for realistic human doorway routing
 HUMAN_ROUTER_WALL_PENALTY_1: float = 0.35  # Corridor-centering weight: keeps humans off furniture corners
 HUMAN_ROUTER_WALL_PENALTY_2: float = 0.10
+# Package A: Robot-Priority Express Zones (soft admissible A* penalties keeping humans out of Kitchen/Bar/Charging/B4-B5/B9-B10!)
+HUMAN_ROUTER_KITCHEN_APRON_RECT: Tuple[float, float, float, float] = (15.80, 11.45, 19.30, 15.20)
+HUMAN_ROUTER_KITCHEN_PENALTY: float = 2.80
+HUMAN_ROUTER_CHARGING_RECT: Tuple[float, float, float, float] = (19.00, 10.60, 23.10, 15.20)
+HUMAN_ROUTER_CHARGING_PENALTY: float = 3.50
+HUMAN_ROUTER_BAR_STRIP_RECT: Tuple[float, float, float, float] = (10.80, 11.40, 16.30, 12.60)
+HUMAN_ROUTER_BAR_PENALTY: float = 1.20
+HUMAN_ROUTER_B4B5_GAP_RECT: Tuple[float, float, float, float] = (5.40, 10.90, 7.65, 12.50)
+HUMAN_ROUTER_B4B5_PENALTY: float = 0.95
+HUMAN_ROUTER_B9B10_GAP_RECT: Tuple[float, float, float, float] = (12.80, 4.70, 14.80, 6.90)
+HUMAN_ROUTER_B9B10_PENALTY: float = 0.75
+# Package A: Dynamic Hall-Density & Departure Metering (keeps hall aisles super airy even with 40 seated diners!)
+GUARD_SLOT0_READY_DIST: float = 0.45       # m: head guest must physically reach Slot 0 before Guard opens gate
+GUARD_MAX_FREE_WALKERS: int = 5            # max total ENTERING + LEAVING customers walking in hall simultaneously (Pkg A)
+MAX_CONCURRENT_LEAVING: int = 4            # max diners standing up to exit simultaneously (extras wait 0.8s at table)
 # Hard no-entry box over 3-lane entrance velvet-rope queue for LEAVING & PATROL (East Exit Lane x>=13.95 stays open!)
 ENTRANCE_QUEUE_NO_ENTRY_RECT: Tuple[float, float, float, float] = (10.72, 0.30, 13.84, 3.60)
+# Table spatial zones for balanced crowd spreading across West, Center, East Booth, Patio & VIP
+TABLE_ZONE_MAP: Dict[str, str] = {
+    "B1": "WEST", "B2": "WEST", "B3": "WEST", "B4": "WEST", "B5": "WEST", "B6": "WEST",
+    "B7": "CENTER", "B8": "CENTER", "B9": "CENTER", "B10": "CENTER",
+    "B11": "EAST", "B12": "EAST",
+    "P1": "PATIO", "P2": "PATIO", "P3": "PATIO",
+    "VIP 1": "VIP1", "VIP 2": "VIP2",
+}
 
 CUSTOMER_MIN_STAY_S: float = 35.0
 CUSTOMER_MAX_STAY_S: float = 75.0
 STAGE1_INITIAL_WALKERS: int = 2
 STAGE1_INITIAL_CUSTOMERS: int = 5
-MAX_CUSTOMERS: int = 70                     # Absolute engine ceiling (used by headless crowd stress tests)
+MAX_CUSTOMERS: int = 95                     # Absolute engine ceiling (supports 2x20 VIP + full main dining)
 # Controlled User-Spawn Limits & Group-Arrival Settings (prevents chaotic spamming!)
-USER_MAX_ACTIVE_CUSTOMERS: int = 36         # Hard cap on total diners in restaurant via user [+] button
+USER_MAX_ACTIVE_CUSTOMERS: int = 64         # Safe cap across 102 seats (allows 1-2 VIP 15-20 parties + regular tables)
 USER_MAX_QUEUE_CUSTOMERS: int = 12          # Max guests waiting inside the 3 velvet-rope stanchion lanes
 USER_MAX_QUEUE_GROUPS: int = 4              # Max distinct parties waiting in queue simultaneously
 CUSTOMER_SPAWN_COOLDOWN_S: float = 2.50     # Minimum seconds between user [+] group spawns
 CUSTOMER_SOLO_SPAWN_COOLDOWN_S: float = 0.90  # Minimum seconds between user [+] solo customer spawns
-CUSTOMER_GROUP_SIZE_CHOICES: Tuple[int, ...] = (2, 2, 3, 3, 4)  # Realistic dining parties (2-4 guests)
+CUSTOMER_GROUP_SIZE_CHOICES: Tuple[int, ...] = (2, 2, 3, 3, 4)  # Realistic regular dining parties (2-4 guests)
+# VIP 20-Seat Banquet Party Rules (never seat 1-4 guests in a 20-seat VIP room!)
+VIP_MIN_GROUP_SIZE: int = 15                # Minimum realistic party size for 20-seat VIP 1 / VIP 2 banquet rooms
+VIP_MAX_GROUP_SIZE: int = 20                # Full 20-seat VIP banquet party capacity
+VIP_QUEUE_INITIAL_BATCH: int = 6            # Leading VIP members placed in velvet-rope queue; rest stream from entrance door
+VIP_HALL_WAVE_MAX_WALKERS: int = 5          # Max simultaneous walking VIP members in hall (zero corridor congestion!)
+VIP_ORDER_TRIGGER_SEATED: int = 8           # Place VIP banquet order once first wave (>=8) sits down
+MIXED_ARRIVAL_VIP_PROB: float = 0.30        # Unified [+] button: ~30% VIP party (15-20) when an empty VIP room is available
+MIXED_ARRIVAL_GROUP_PROB: float = 0.45      # Unified [+] button: ~45% regular group (2-4), remaining ~25% solo (1)
 # Auto-Simulation Mode (Autonomous Continuous Restaurant Flow: [U] AutoSim)
 AUTOSIM_INTERVAL_MIN_S: float = 4.20        # s: min interval between automatic guest arrivals
 AUTOSIM_INTERVAL_MAX_S: float = 7.50        # s: max interval between automatic guest arrivals
 AUTOSIM_QUIET_INTERVAL_S: float = 1.80      # s: faster nudge if hall & queue are completely quiet
 AUTOSIM_GROUP_PROB: float = 0.65            # 65% dining groups (2-4 guests), 35% solo customers (1 guest)
+AUTOSIM_VIP_PROB: float = 0.22              # 22% chance to welcome a 15-20 VIP banquet party when a VIP room is empty
 AUTOSIM_MAX_QUEUE_CUSTOMERS: int = 8        # Pause auto-spawning if entrance queue >= 8 guests
-AUTOSIM_MAX_ACTIVE_CUSTOMERS: int = 26      # Maintain lively crowd without congestion flood
+AUTOSIM_MAX_ACTIVE_CUSTOMERS: int = 52      # Maintain lively crowd (including VIP 15-20 rooms) without congestion flood
+# Package 2 Order-Flow Stability (Closed-Loop Admission Control: keeps lambda < mu so queue NEVER snowballs!)
+AUTOSIM_BALANCED_INTERVAL_MIN_S: float = 7.50
+AUTOSIM_BALANCED_INTERVAL_MAX_S: float = 11.50
+AUTOSIM_MAX_ACTIVE_ORDERS: int = 5          # Match 5-robot fleet (1:1 ratio -> near-zero queue delay!)
+AUTOSIM_MAX_QUEUED_ORDERS: int = 2          # Pause AutoSim arrivals if >= 2 cooked orders await robots
+CUSTOMER_POST_SERVE_MIN_STAY_S: float = 26.0  # s: guests enjoy delivered dishes before departing
+CUSTOMER_POST_SERVE_MAX_STAY_S: float = 48.0
+CUSTOMER_MAX_UNSERVED_WAIT_S: float = 150.0   # s: safety ceiling if chef gate is manually left closed forever
+ORDER_VIP_PRIORITY_BONUS_S: float = 25.0      # s: Aging priority bonus -> VIP first normally, zero regular starvation!
+MULTI_TRAY_MAX_STOPS: int = 2                 # Robot 2-tray multi-stop delivery (max 2 nearby same-zone tables!)
+MULTI_TRAY_MAX_STOP_DIST_M: float = 5.20      # m: max same-zone inter-table distance (never pair across walls!)
 
 # Wide-boulevard dining waypoints (excludes entrance queue (13.2, 2.5) and tight VIP/Patio doorways!)
 PEDESTRIAN_WALK_WAYPOINTS: Tuple[Tuple[float, float], ...] = (
@@ -253,6 +329,7 @@ class SeatSpec:
     approach_point: Tuple[float, float]
     facing_rad: float
     back_side: str = "N"  # N | S | E | W
+    customer_approach: Tuple[float, float] = (0.0, 0.0)  # Package A: separated customer side (falls back to approach_point)
 
 
 @dataclass(frozen=True)
@@ -339,6 +416,34 @@ KITCHEN_SINK_BASINS: Tuple[Tuple[float, float, float, float], ...] = (
 KITCHEN_PASS_TRAYS: Tuple[Tuple[float, float], ...] = (
     (16.85, 15.92), (17.65, 15.92), (18.45, 15.92),
 )
+
+
+@dataclass(frozen=True)
+class ChefStationSpec:
+    dish_code: str
+    short_label: str
+    station_xy: Tuple[float, float]
+    chef_xy: Tuple[float, float]
+    effect: str                        # "tea" | "steamer" | "burner" | "vip_plate" | "oven" | "sink"
+    scarf_rgb: Tuple[int, int, int]
+    role: str = "line_chef"            # "head_chef" | "sous_chef" | "line_chef" | "prep_helper"
+    is_head_chef: bool = False
+    label_y_offset_px: int = 0
+
+
+# 8 Hierarchical Kitchen Personnel inside NHÀ BẾP & CHẾ BIẾN:
+#   1 Head Chef (BẾP TRƯỞNG M7 VIP) + 2 Sous Chefs (B.PHÓ M1, B.PHÓ M5)
+#   + 4 Dish Specialists (BẾP M6, M4, M2, M3) + 1 Prep Helper (PHỤ BẾP at Sink/Prep)
+KITCHEN_CHEF_STATIONS: Tuple[ChefStationSpec, ...] = (
+    ChefStationSpec("M6", "BẾP M6", (12.48, 18.95), (12.48, 17.88), "tea", (36, 152, 92), "line_chef", False, 0),
+    ChefStationSpec("M4", "BẾP M4", (13.58, 18.95), (13.58, 17.88), "steamer", (28, 156, 168), "line_chef", False, 11),
+    ChefStationSpec("M1", "B.PHÓ M1", (14.90, 18.98), (14.90, 17.88), "burner", (218, 86, 26), "sous_chef", False, 0),
+    ChefStationSpec("M2", "BẾP M2", (15.80, 18.98), (15.80, 17.88), "burner", (218, 154, 22), "line_chef", False, 11),
+    ChefStationSpec("M3", "BẾP M3", (16.70, 18.98), (16.70, 17.88), "burner", (224, 112, 34), "line_chef", False, 0),
+    ChefStationSpec("M7", "BẾP TRƯỞNG", (18.18, 18.95), (18.18, 17.88), "vip_plate", (186, 28, 48), "head_chef", True, 11),
+    ChefStationSpec("M5", "B.PHÓ M5", (20.10, 18.95), (20.10, 17.88), "oven", (136, 52, 168), "sous_chef", False, 0),
+    ChefStationSpec("PREP", "PHỤ BẾP", (23.30, 18.95), (23.30, 17.88), "sink", (72, 148, 188), "prep_helper", False, 0),
+)
 WC_TOILET_RECTS: Tuple[Tuple[float, float, float, float], ...] = (
     (24.75, 14.45, 0.65, 0.50),
     (24.75, 11.55, 0.65, 0.50),
@@ -368,9 +473,10 @@ ENTRANCE_EXIT_POS: Tuple[float, float] = (14.65, 1.05)
 ENTRANCE_VESTIBULE_X_MAX: float = 15.60
 
 # 5 Dedicated Exit Doors (3 Public + 2 Private VIP) — eliminates bidirectional exit jams!
+# LỐI RA 2 widened to 1.235 m hallway (lattice_screen lowered to y=10.90) for side-by-side west exits!
 EXIT_DOORS: Tuple[ExitDoorSpec, ...] = (
     ExitDoorSpec("EXIT_SOUTH", "LỐI RA 1", (14.05, 0.0, 1.35, WALL_THICKNESS), (14.65, 1.05), (14.72, 0.62), "PUBLIC", "S"),
-    ExitDoorSpec("EXIT_WEST", "LỐI RA 2", (0.0, 11.62, WALL_THICKNESS, 1.02), (0.72, 12.00), (1.30, 12.02), "PUBLIC", "W"),
+    ExitDoorSpec("EXIT_WEST", "LỐI RA 2", (0.0, 11.22, WALL_THICKNESS, 1.04), (0.72, 11.74), (1.30, 11.74), "PUBLIC", "W"),
     ExitDoorSpec("EXIT_PATIO", "LỐI RA 3", (MAP_WIDTH - WALL_THICKNESS, 6.25, WALL_THICKNESS, 1.40), (25.22, 6.95), (24.68, 6.95), "PUBLIC", "E"),
     ExitDoorSpec("EXIT_VIP1", "RA VIP 1", (7.60, MAP_HEIGHT - WALL_THICKNESS, 1.35, WALL_THICKNESS), (8.30, 19.15), (8.30, 19.46), "VIP 1", "N"),
     ExitDoorSpec("EXIT_VIP2", "RA VIP 2", (7.60, 0.0, 1.35, WALL_THICKNESS), (8.30, 0.85), (8.30, 0.54), "VIP 2", "S"),
@@ -404,9 +510,9 @@ ENTRANCE_QUEUE_SLOTS: Tuple[Tuple[float, float], ...] = (
     (12.33, 1.25), (12.33, 1.85), (12.33, 2.45), (12.33, 3.05),
     # Lane 3 (West — U-turn at top, heading South)
     (11.38, 3.05), (11.38, 2.45), (11.38, 1.85), (11.38, 1.25),
-    # Headless stress-test overflow slots (slots 12..17; user [+] button caps strictly at 12!)
-    (14.40, 2.86), (14.40, 2.24), (14.40, 1.62),
-    (14.40, 1.00), (15.10, 2.24), (15.10, 1.62),
+    # Headless stress-test overflow slots inside Reception Lounge (completely clear of East Exit Lane LỐI RA 1!)
+    (16.45, 2.15), (17.10, 2.15), (17.75, 2.15),
+    (18.40, 2.15), (19.05, 2.15), (16.45, 2.80),
 )
 
 CHARGING_DOCKS: Tuple[Tuple[float, float], ...] = (
@@ -438,18 +544,28 @@ FLEET_START_POSES: Tuple[Tuple[float, float, float], ...] = (
     (20.15, 11.65, math.pi / 2.0),    # R4: parked at Dock S4
     (21.95, 11.65, math.pi / 2.0),    # R5: parked at Dock S5
 )
-KITCHEN_WAIT_SLOTS: Tuple[Tuple[float, float], ...] = (
-    (17.75, 14.15),   # Primary Pass Counter pickup
-    (16.55, 14.05),   # West pass apron wait slot (1.20 m clear)
-    (17.75, 12.65),   # South-center staging slot (1.50 m south)
-    (18.85, 11.75),   # South-east open apron staging slot
-    (16.55, 11.75),   # South-west open apron staging slot
+# Non-Blocking Call-Up Robot Pickup Queue at QUẦY RA MÓN:
+#   - Slot 0 (17.75, 14.15) is the ONLY loading position (Q1).
+#   - Slot 1 (18.35, 12.85) is the single ready staging spot (Q2), keeping West Exit (x=16.65) & Charging clear!
+#   - Q3..Q5 wait inside their own Charging Docks (if already docked) or at outer wide boulevards — NEVER blocking S1-S5!
+ROBOT_PICKUP_QUEUE_SLOTS: Tuple[Tuple[float, float], ...] = (
+    (17.75, 14.15),   # Slot 0 (Q1): ACTIVE PICKUP at Pass Counter (ONLY loading spot!)
+    (18.35, 12.85),   # Slot 1 (Q2): Ready spot (1.70m east of West exit lane, 1.50m west of S1/S4!)
+    (17.75, 10.65),   # Slot 2 (Q3): Outer South intersection (clear of Kitchen-Charging throat!)
+    (17.75, 8.20),    # Slot 3 (Q4): Wide Patio-Avenue boulevard
+    (13.75, 11.35),   # Slot 4 (Q5): Wide West-Bar open intersection
 )
+PICKUP_PAD_CLEAR_DIST: float = 1.28       # m: Q1 waits cleanly until loaded robot exits 1.28m past PICKUP!
+KITCHEN_WAIT_SLOTS: Tuple[Tuple[float, float], ...] = ROBOT_PICKUP_QUEUE_SLOTS
+KITCHEN_WAIT_SLOTS_PKG_A: Tuple[Tuple[float, float], ...] = ROBOT_PICKUP_QUEUE_SLOTS
 KITCHEN_STAGING_SLOTS: Tuple[Tuple[float, float], ...] = (
     (17.75, 14.15),
     (17.75, 12.65),
 )
 KITCHEN_APRON_MAX_ACTIVE: int = 2         # Spread 3rd+ pickup robot to outer staging slots first
+MULTI_ROBOT_CLUSTER_STUCK_S: float = 1.20 # s: trigger multi-robot cluster escape when >=2 peers knot together
+MULTI_ROBOT_BACKOFF_DURATION_S: float = 0.90  # s: controlled LiDAR-safe reverse by yielding blocker to open throat
+MULTI_ROBOT_WATCHDOG_STUCK_S: float = 4.50    # s: anti-starvation watchdog forces 360-deg LiDAR escape + replan!
 STAGE2_DEMO_TABLES: Tuple[str, ...] = ("VIP 1", "VIP 2", "P1", "B5", "B9")
 
 # Multi-robot priority hierarchy (higher value has right-of-way in narrow aisles)
@@ -478,7 +594,7 @@ ORDER_URGENT_WAIT_S: float = 30.0          # s: allow >=55% charging robot to as
 # Auto serving cycle & Manual keyboard driving parameters
 KITCHEN_LOAD_TIME_S: float = 0.80          # s: pickup dish pause at Pass Counter
 TABLE_SERVE_TIME_S: float = 1.20           # s: table delivery drop-off pause
-PICKUP_ARRIVAL_DIST: float = 0.55          # m: close enough to Pass Counter pickup
+PICKUP_ARRIVAL_DIST: float = 0.34          # m: robot must stand squarely on the PICKUP pad right at Pass Counter!
 DOCK_ARRIVAL_DIST: float = 0.50            # m: close enough to dedicated Charging Dock S1-S5
 FLEET_MAP_UPDATE_STRIDE: int = 2           # Update shared occ_grid every Nth tick (10 Hz x 5 robots = 50 scans/s)
 TEST_LOW_BATTERY_PCT: float = 18.0         # %: quick-test trigger below 20% threshold
@@ -540,44 +656,48 @@ def _make_rect_table(
     seat_cfg: str, service_pt: Tuple[float, float],
     booth: bool = False, has_rug: bool = False, is_patio: bool = False,
     aisle_approach: bool = False,
+    customer_approach_pt: Tuple[float, float] = (0.0, 0.0),
 ) -> TableSpec:
     chairs: List[RectSpec] = []
     seats: List[SeatSpec] = []
     sid = 1
+    cust_pt = customer_approach_pt if customer_approach_pt != (0.0, 0.0) else service_pt
     if seat_cfg == "4_ns":
         for dx in (-w * 0.27, w * 0.27):
             rn = RectSpec(cx + dx - 0.21, cy + h / 2.0 + 0.05, 0.42, 0.32, "chair")
             chairs.append(rn)
             app_n = service_pt if aisle_approach else (cx + dx, rn.y + 0.62)
-            seats.append(SeatSpec(sid, rn, (cx + dx, rn.y + 0.16), app_n, -math.pi / 2.0, "N"))
+            seats.append(SeatSpec(sid, rn, (cx + dx, rn.y + 0.16), app_n, -math.pi / 2.0, "N", app_n))
             sid += 1
             rs = RectSpec(cx + dx - 0.21, cy - h / 2.0 - 0.37, 0.42, 0.32, "chair")
             chairs.append(rs)
             app_s = service_pt if aisle_approach else (cx + dx, rs.y - 0.38)
-            seats.append(SeatSpec(sid, rs, (cx + dx, rs.y + 0.16), app_s, math.pi / 2.0, "S"))
+            seats.append(SeatSpec(sid, rs, (cx + dx, rs.y + 0.16), app_s, math.pi / 2.0, "S", app_s))
             sid += 1
         cap = 4
     elif seat_cfg == "6_ew":
         for dy in (-0.86, 0.0, 0.86):
             rw = RectSpec(cx - w / 2.0 - 0.37, cy + dy - 0.21, 0.32, 0.42, "chair")
             chairs.append(rw)
-            seats.append(SeatSpec(sid, rw, (rw.x + 0.16, cy + dy), (rw.x - 0.48, cy + dy), 0.0, "W"))
+            app_w = (rw.x - 0.48, cy + dy)
+            seats.append(SeatSpec(sid, rw, (rw.x + 0.16, cy + dy), app_w, 0.0, "W", app_w))
             sid += 1
             re = RectSpec(cx + w / 2.0 + 0.05, cy + dy - 0.21, 0.32, 0.42, "chair")
             chairs.append(re)
-            seats.append(SeatSpec(sid, re, (re.x + 0.16, cy + dy), (re.x + 0.72, cy + dy), -math.pi, "E"))
+            app_e = (re.x + 0.72, cy + dy)
+            seats.append(SeatSpec(sid, re, (re.x + 0.16, cy + dy), app_e, -math.pi, "E", app_e))
             sid += 1
         cap = 6
     else:
         # Booth: 2 upholstered benches (north & south), 2 guests per bench = 4 seats
-        # Approach cleanly from the open service-point aisle side!
+        # Package A separates customer seating side (`cust_pt`) from robot `service_point`!
         bn = RectSpec(cx - w / 2.0 - 0.05, cy + h / 2.0 + 0.05, w + 0.10, 0.46, "chair")
         bs = RectSpec(cx - w / 2.0 - 0.05, cy - h / 2.0 - 0.51, w + 0.10, 0.46, "chair")
         chairs.extend([bn, bs])
         for dx in (-0.48, 0.48):
-            seats.append(SeatSpec(sid, bn, (cx + dx, bn.y + 0.23), service_pt, -math.pi / 2.0, "N"))
+            seats.append(SeatSpec(sid, bn, (cx + dx, bn.y + 0.23), service_pt, -math.pi / 2.0, "N", cust_pt))
             sid += 1
-            seats.append(SeatSpec(sid, bs, (cx + dx, bs.y + 0.23), service_pt, math.pi / 2.0, "S"))
+            seats.append(SeatSpec(sid, bs, (cx + dx, bs.y + 0.23), service_pt, math.pi / 2.0, "S", cust_pt))
             sid += 1
         cap = 4
     return TableSpec(
@@ -591,20 +711,22 @@ def _make_rect_table(
 def _make_round_table(
     table_id: int, label: str, cx: float, cy: float, r: float,
     service_pt: Tuple[float, float], umbrella: bool = False, is_patio: bool = False,
+    customer_approach_pt: Tuple[float, float] = (0.0, 0.0),
 ) -> TableSpec:
     chairs: List[RectSpec] = []
     seats: List[SeatSpec] = []
     sid = 1
+    cust_pt = customer_approach_pt if customer_approach_pt != (0.0, 0.0) else service_pt
     for ang_deg, side in ((45, "N"), (135, "N"), (225, "S"), (315, "S")):
         a = math.radians(ang_deg)
         ch_x = cx + (r + 0.25) * math.cos(a)
         ch_y = cy + (r + 0.25) * math.sin(a)
         rect = RectSpec(ch_x - 0.20, ch_y - 0.20, 0.40, 0.40, "chair")
         chairs.append(rect)
-        # Always approach/exit round tables from their open aisle service_point
-        # so guests never clip diagonal chair corners on SEATED -> LEAVING.
+        # Package A separates customer approach (`cust_pt`) from robot `service_point` so diners & robots
+        # never contest the exact same table-edge spot!
         facing = math.atan2(cy - ch_y, cx - ch_x)
-        seats.append(SeatSpec(sid, rect, (ch_x, ch_y), service_pt, facing, side))
+        seats.append(SeatSpec(sid, rect, (ch_x, ch_y), service_pt, facing, side, cust_pt))
         sid += 1
     return TableSpec(
         table_id=table_id, label=label, is_vip=False, is_patio=is_patio,
@@ -621,22 +743,22 @@ def build_restaurant_tables() -> List[TableSpec]:
         _make_rect_table(1, "B1", 1.95, 13.30, 1.75, 1.15, "4_ns", (3.65, 13.30)),
         _make_rect_table(2, "B2", 1.95, 9.75, 1.75, 1.15, "4_ns", (3.65, 9.75), aisle_approach=True),
         _make_rect_table(3, "B3", 2.00, 6.45, 2.05, 1.00, "booth", (3.85, 6.45), booth=True),
-        # Center-Left Column (B4 round, B5 6-seat family rug table, B6 round)
-        _make_round_table(4, "B4", 6.45, 13.35, 0.80, (4.65, 13.35)),
+        # Center-Left Column (B4 round, B5 6-seat family rug table, B6 round) — Customer East, Robot West!
+        _make_round_table(4, "B4", 6.45, 13.35, 0.80, (4.65, 13.35), customer_approach_pt=(8.05, 13.35)),
         _make_rect_table(5, "B5", 6.55, 9.75, 1.30, 2.40, "6_ew", (4.70, 9.75), has_rug=True),
-        _make_round_table(6, "B6", 6.45, 6.40, 0.80, (4.65, 6.40)),
-        # Center-Right 2x2 Round Dining (B7-B10)
-        _make_round_table(7, "B7", 11.85, 9.70, 0.78, (10.05, 9.70)),
-        _make_round_table(8, "B8", 15.65, 9.70, 0.78, (13.85, 9.70)),
-        _make_round_table(9, "B9", 11.85, 6.00, 0.78, (10.05, 6.00)),
-        _make_round_table(10, "B10", 15.65, 6.00, 0.78, (13.85, 6.00)),
-        # Right Booth Column (B11 upper, B12 lower -> wide 2.0m avenue to Patio!)
-        _make_rect_table(11, "B11", 19.65, 9.45, 2.00, 0.90, "booth", (17.75, 9.45), booth=True),
-        _make_rect_table(12, "B12", 19.65, 5.45, 2.00, 0.90, "booth", (17.75, 5.45), booth=True),
-        # Outdoor Patio / Terrace (P1, P2, P3 — served by robots, full 4-corner access!)
-        _make_round_table(13, "P1", 23.85, 8.40, 0.68, (22.35, 7.65), umbrella=True, is_patio=True),
+        _make_round_table(6, "B6", 6.45, 6.40, 0.80, (4.65, 6.40), customer_approach_pt=(8.05, 6.40)),
+        # Center-Right 2x2 Round Dining (B7-B10) — Customer Central Boulevard (N/S), Robot West!
+        _make_round_table(7, "B7", 11.85, 9.70, 0.78, (10.05, 9.70), customer_approach_pt=(11.85, 8.30)),
+        _make_round_table(8, "B8", 15.65, 9.70, 0.78, (13.85, 9.70), customer_approach_pt=(15.65, 8.30)),
+        _make_round_table(9, "B9", 11.85, 6.00, 0.78, (10.05, 6.00), customer_approach_pt=(11.85, 7.40)),
+        _make_round_table(10, "B10", 15.65, 6.00, 0.78, (13.85, 6.00), customer_approach_pt=(15.65, 7.40)),
+        # Right Booth Column (B11 upper, B12 lower -> Customer Patio Avenue side, Robot West!)
+        _make_rect_table(11, "B11", 19.65, 9.45, 2.00, 0.90, "booth", (17.75, 9.45), booth=True, customer_approach_pt=(18.15, 8.15)),
+        _make_rect_table(12, "B12", 19.65, 5.45, 2.00, 0.90, "booth", (17.75, 5.45), booth=True, customer_approach_pt=(18.15, 6.75)),
+        # Outdoor Patio / Terrace (P1, P2, P3 — Customer center Patio side, Robot West!)
+        _make_round_table(13, "P1", 23.85, 8.40, 0.68, (22.35, 7.65), umbrella=True, is_patio=True, customer_approach_pt=(23.85, 7.15)),
         _make_rect_table(14, "P2", 24.05, 5.45, 1.04, 1.04, "4_ns", (22.45, 5.45), is_patio=True),
-        _make_round_table(15, "P3", 23.85, 2.50, 0.68, (22.35, 3.85), umbrella=True, is_patio=True),
+        _make_round_table(15, "P3", 23.85, 2.50, 0.68, (22.35, 3.85), umbrella=True, is_patio=True, customer_approach_pt=(23.85, 3.75)),
         # 2 Luxury 20-Seat Private VIP Rooms (full 360-deg perimeter robot circulation!)
         _make_vip_20(16, "VIP 1", 5.35, 17.60, (5.35, 15.95)),
         _make_vip_20(17, "VIP 2", 5.35, 2.40, (5.35, 4.05)),
@@ -688,8 +810,8 @@ def build_static_walls() -> List[RectSpec]:
         RectSpec(15.60, 4.24, 5.50, t, "wall"),
         RectSpec(17.20, 2.85, 2.00, 0.72, "reception_desk"),
 
-        # Heritage Wooden Lattice Screen & Bougainvillea Planter Dividers
-        RectSpec(0.28, 11.35, 3.00, 0.22, "lattice_screen"),
+        # Heritage Wooden Lattice Screen (lowered to y=10.90 & width 2.45m -> wide 1.235m hallway to LỐI RA 2!)
+        RectSpec(0.28, 10.90, 2.45, 0.22, "lattice_screen"),
         RectSpec(0.28, 8.05, 3.00, 0.34, "planter_box"),
         RectSpec(8.45, 8.50, 0.34, 2.50, "planter_box"),
     ]
@@ -715,14 +837,14 @@ RESTAURANT_MENU: Tuple[MenuItem, ...] = (
     MenuItem("M6", "Trà Mót Thảo Mộc", 2.0, 35000),
     MenuItem("M7", "Mâm Tiệc Hội An VIP", 12.0, 480000),
 )
-ORDER_EXTRA_DISH_COOK_S: float = 1.5
+ORDER_EXTRA_DISH_COOK_S: float = 0.5        # 8 specialist chefs cook dishes in parallel (+0.5s plating per extra dish)
 ORDER_SLA_WARN_S: float = 45.0
 SERVED_DISH_DISPLAY_S: float = 90.0
 SERVED_DISH_MAX_REGULAR: int = 4
 SERVED_DISH_MAX_VIP: int = 6
 APOLOGY_BUBBLE_DURATION_S: float = 5.0
 CHEF_BUTTON_WORLD_RECT: Tuple[float, float, float, float] = (16.15, 15.02, 3.05, 0.58)
-STAGE3_ORDER_DASHBOARD_ROWS: int = 9
+STAGE3_ORDER_DASHBOARD_ROWS: int = 10
 STAGE3_SIDE_PANEL_W: int = 466
 STAGE3_STARTER_ORDERS: Tuple[Tuple[str, int, float], ...] = (
     ("B7", 0, 2.0),
@@ -745,7 +867,7 @@ ROBOT_HEADING_ARROW_M: float = 0.36
 
 ZONE_SIGNBOARDS: Tuple[Tuple[str, Tuple[float, float], str, str, str], ...] = (
     ("PHÒNG VIP 1 (20 KHÁCH)", (5.35, 19.32), "sign_vip_fg", "sign_vip_bg", "lbl"),
-    ("NHÀ BẾP & CHẾ BIẾN", (18.20, 17.20), "sign_kitchen_fg", "sign_kitchen_bg", "zone"),
+    ("NHÀ BẾP & CHẾ BIẾN", (23.35, 16.30), "sign_kitchen_fg", "sign_kitchen_bg", "zone"),
     ("QUẦY RA MÓN", (17.68, 15.30), "sign_counter_fg", "sign_counter_bg", "sm"),
     ("QUẦY TRÀ & BAR", (13.50, 13.88), "sign_bar_fg", "sign_bar_bg", "lbl"),
     ("5 TRẠM SẠC (S1–S5)", (21.05, 13.00), "sign_dock_fg", "sign_dock_bg", "sm"),
@@ -964,6 +1086,11 @@ COLORS: Dict[str, Tuple[int, int, int]] = {
     "manual_badge": (142, 58, 214),
     "alert_banner_bg": (148, 32, 32),
     "btn_amber": (164, 86, 10),
+    "btn_export": (18, 114, 128),
+    "btn_omni_bg": (18, 124, 134),
+    "btn_diff_bg": (58, 72, 96),
+    "omni_wheel": (42, 198, 212),
+    "omni_frame": (250, 214, 102),
     "order_cooking": (234, 138, 36),
     "order_ready": (245, 198, 42),
     "order_queued": (56, 189, 248),
