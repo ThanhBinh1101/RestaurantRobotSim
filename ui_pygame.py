@@ -752,6 +752,7 @@ class Stage1PygameUI:
         rgb = np.repeat(gray.T[:, :, None], 3, axis=2)
         raw_surf = pygame.surfarray.make_surface(rgb)
         self._cached_minimap_surf = pygame.transform.scale(raw_surf, (self._mini_map_rect.w, self._mini_map_rect.h))
+        self._cached_pure_map_surf = pygame.transform.scale(raw_surf, (cfg.MAP_PIXEL_W, cfg.MAP_PIXEL_H))
         if self.show_lidar_map_overlay:
             ov = pygame.transform.scale(raw_surf, (cfg.MAP_PIXEL_W, cfg.MAP_PIXEL_H))
             ov.set_alpha(150)
@@ -1739,7 +1740,7 @@ class Stage2PygameUI(Stage1PygameUI):
         nodes = sel.navigator.current_plan.nodes_expanded if sel.navigator.current_plan else 0
         plan_ms = sel.navigator.current_plan.planning_time_ms if sel.navigator.current_plan else 0.0
         seated, walking, staff = self.env.get_customer_counts()
-        explored_pct = fleet.occ_grid.get_explored_ratio() * 100.0
+        explored_pct = fleet.occ_grid.get_scannable_coverage_pct()
         min_l = sel.last_scan.min_range if sel.last_scan is not None else cfg.LIDAR_MAX_RANGE
         carry_tag = "Có món" if sel.robot.carrying_food else "Rỗng"
 
@@ -1838,6 +1839,9 @@ class Stage3PygameUI(Stage2PygameUI):
         self._setup_card_rect: pygame.Rect = pygame.Rect((self._logical_w - 620) // 2, (self._logical_h - 486) // 2, 620, 486)
         self._setup_hit_rects: Dict[str, pygame.Rect] = {}
         self._build_setup_modal_layout()
+        # Pre-Service Odometry Full-Map Scanner interactive button hit rects
+        self._cached_pure_map_surf: Optional[pygame.Surface] = None
+        self._mapping_hit_rects: Dict[str, pygame.Rect] = {}
 
     def _build_setup_modal_layout(self) -> None:
         card = self._setup_card_rect
@@ -2680,6 +2684,164 @@ class Stage3PygameUI(Stage2PygameUI):
                 pygame.draw.line(self.screen, C["bubble_border"], (tx + 5, rect.bottom), (tx, rect.bottom + 7), 2)
             self.screen.blit(txt, txt.get_rect(center=rect.center))
 
+    def hit_test_mapping_button(self, window_pos: Tuple[int, int]) -> Optional[str]:
+        """Hit-test interactive buttons on the Pre-Service Odometry Mapping Banner."""
+        lpos = self.window_to_logical(window_pos)
+        for key, rect in self._mapping_hit_rects.items():
+            if rect.collidepoint(lpos):
+                return key
+        return None
+
+    def _draw_odometry_mapping_overlay(
+        self,
+        target_surf: pygame.Surface,
+        scanner,
+        fleet: FleetManager,
+    ) -> None:
+        """Render Pre-Service R1 Odometry Mapping banner, progress bar & action buttons."""
+        C = cfg.COLORS
+        mouse_pos = self._get_logical_mouse_pos()
+        self._mapping_hit_rects = {}
+        r1 = fleet.agents[0]
+        phase = scanner.phase
+
+        if phase == "WAIT_FOR_SCAN":
+            card = pygame.Rect((cfg.MAP_PIXEL_W - 560) // 2, 16, 560, 128)
+            self._shadow_rect(target_surf, card, offset=(4, 6), alpha=110, radius=10)
+            pygame.draw.rect(target_surf, (26, 22, 28), card, border_radius=10)
+            pygame.draw.rect(target_surf, C["gold_trim"], card, 2, border_radius=10)
+
+            t1 = self.font_title.render("BƯỚC 1: QUÉT XÂY DỰNG BẢN ĐỒ NHÀ HÀNG (R1 ODOMETRY + LIDAR)", True, C["gold_trim"])
+            target_surf.blit(t1, t1.get_rect(midtop=(card.centerx, card.y + 10)))
+            r1_kind = "Omni 3 bánh" if r1.robot_type == cfg.ROBOT_TYPE_OMNI else "Vi sai 2 bánh"
+            t2 = self.font_small.render(
+                f"Bản đồ hiện tại: 0.0% (Chưa quét) | Robot R1 ({r1_kind}) sẵn sàng quét toàn bộ 19 khu vực nhà hàng",
+                True, C["text_primary"],
+            )
+            target_surf.blit(t2, t2.get_rect(midtop=(card.centerx, card.y + 33)))
+            t3 = self.font_tiny.render(
+                "Bấm nút bên dưới để R1 chạy định vị Odometry + quét LiDAR vẽ hoàn chỉnh bản đồ rồi mới mở quán phục vụ",
+                True, C["text_muted"],
+            )
+            target_surf.blit(t3, t3.get_rect(midtop=(card.centerx, card.y + 52)))
+
+            btn_scan = pygame.Rect(card.x + 70, card.y + 74, 300, 38)
+            btn_skip = pygame.Rect(btn_scan.right + 12, card.y + 74, 108, 38)
+            self._mapping_hit_rects["start_scan"] = btn_scan
+            self._mapping_hit_rects["skip_scan"] = btn_skip
+
+            hov_s = btn_scan.collidepoint(mouse_pos)
+            pygame.draw.rect(target_surf, C["chef_btn_hover"] if hov_s else C["chef_btn_ready"], btn_scan, border_radius=7)
+            pygame.draw.rect(target_surf, C["chef_btn_border"], btn_scan, 2, border_radius=7)
+            px_i, py_i = btn_scan.x + 18, btn_scan.centery
+            pygame.draw.polygon(target_surf, C["white"], [(px_i, py_i - 6), (px_i, py_i + 6), (px_i + 10, py_i)])
+            lbl_s = self.font_body.render("QUÉT BẢN ĐỒ (R1 ODOMETRY) [S]", True, C["white"])
+            target_surf.blit(lbl_s, lbl_s.get_rect(midleft=(px_i + 18, py_i)))
+
+            hov_k = btn_skip.collidepoint(mouse_pos)
+            pygame.draw.rect(target_surf, C["btn_hover"] if hov_k else (58, 50, 56), btn_skip, border_radius=7)
+            pygame.draw.rect(target_surf, C["panel_border"], btn_skip, 1, border_radius=7)
+            lbl_k = self.font_small.render("Bỏ qua >>", True, C["text_muted"] if not hov_k else C["white"])
+            target_surf.blit(lbl_k, lbl_k.get_rect(center=btn_skip.center))
+            return
+
+        if phase == "SCANNING":
+            card = pygame.Rect((cfg.MAP_PIXEL_W - 690) // 2, 10, 690, 82)
+            self._shadow_rect(target_surf, card, offset=(3, 5), alpha=96, radius=9)
+            pygame.draw.rect(target_surf, (24, 22, 28), card, border_radius=9)
+            pygame.draw.rect(target_surf, (66, 214, 232), card, 2, border_radius=9)
+
+            wp_cur = min(scanner.wp_idx + 1, scanner.total_waypoints)
+            t1 = self.font_body.render(
+                f"R1 ĐANG QUÉT BẢN ĐỒ (ODOMETRY + LIDAR) — Điểm {wp_cur}/{scanner.total_waypoints}: {scanner.current_zone_name}",
+                True, C["gold_trim"],
+            )
+            target_surf.blit(t1, (card.x + 12, card.y + 7))
+
+            # Progress bar
+            cov = scanner.coverage_pct
+            pb = pygame.Rect(card.x + 12, card.y + 29, 340, 16)
+            pygame.draw.rect(target_surf, (44, 40, 48), pb, border_radius=5)
+            fill_w = max(4, int(round(pb.w * min(1.0, cov / 100.0))))
+            pygame.draw.rect(target_surf, (24, 178, 128), (pb.x, pb.y, fill_w, pb.h), border_radius=5)
+            pygame.draw.rect(target_surf, C["gold_trim"], pb, 1, border_radius=5)
+            pt = self.font_tiny.render(f"Độ phủ bản đồ: {cov:.1f}% ({fleet.occ_grid.get_explored_cells()} ô)", True, C["white"])
+            target_surf.blit(pt, pt.get_rect(center=pb.center))
+
+            # Live Odometry pose & drift readout
+            ox, oy, oth = r1.robot.odom_pose
+            o_str = f"Odom: ({ox:.1f}, {oy:.1f}, {math.degrees(oth):.0f}°) | Sai số: {r1.robot.odom_error_m:.2f}m | Quãng: {scanner.scan_distance_m:.0f}m"
+            target_surf.blit(self.font_tiny.render(o_str, True, (152, 242, 255)), (card.x + 12, card.y + 53))
+
+            # 3 crisp control pills on right side of scanning bar
+            b_spd = pygame.Rect(card.x + 364, card.y + 27, 94, 28)
+            b_view = pygame.Rect(b_spd.right + 6, card.y + 27, 134, 28)
+            b_skip = pygame.Rect(b_view.right + 6, card.y + 27, 74, 28)
+            self._mapping_hit_rects["cycle_speed"] = b_spd
+            self._mapping_hit_rects["toggle_pure_map"] = b_view
+            self._mapping_hit_rects["skip_scan"] = b_skip
+
+            for br, blbl, act_bg in (
+                (b_spd, f"Tốc độ: {scanner.speed_mult}×", C["btn_active"]),
+                (b_view, f"[B] Map thuần: {'ON' if scanner.pure_map_view else 'OFF'}", C["btn_omni_bg"] if scanner.pure_map_view else (56, 50, 58)),
+                (b_skip, "Bỏ qua", (118, 44, 48)),
+            ):
+                hov = br.collidepoint(mouse_pos)
+                pygame.draw.rect(target_surf, C["btn_hover"] if hov else act_bg, br, border_radius=5)
+                pygame.draw.rect(target_surf, C["gold_trim"] if hov else C["panel_border"], br, 1, border_radius=5)
+                bt = self.font_tiny.render(blbl, True, C["white"])
+                target_surf.blit(bt, bt.get_rect(center=br.center))
+            return
+
+        if phase == "SCAN_COMPLETE":
+            card = pygame.Rect((cfg.MAP_PIXEL_W - 630) // 2, 12, 630, 114)
+            self._shadow_rect(target_surf, card, offset=(4, 6), alpha=110, radius=10)
+            pygame.draw.rect(target_surf, (22, 34, 30), card, border_radius=10)
+            pygame.draw.rect(target_surf, (66, 224, 148), card, 2, border_radius=10)
+
+            t1 = self.font_title.render("HOÀN TẤT QUÉT TOÀN BỘ BẢN ĐỒ NHÀ HÀNG (ODOMETRY + LIDAR)", True, (118, 252, 178))
+            t1_rect = t1.get_rect(midtop=(card.centerx + 8, card.y + 10))
+            target_surf.blit(t1, t1_rect)
+            # Crisp vector checkmark left of title
+            cx_k, cy_k = t1_rect.left - 14, t1_rect.centery
+            pygame.draw.lines(target_surf, (118, 252, 178), False, [(cx_k - 5, cy_k), (cx_k - 1, cy_k + 4), (cx_k + 6, cy_k - 4)], 2)
+            stats = (
+                f"Độ phủ: {scanner.coverage_pct:.1f}% ({fleet.occ_grid.get_explored_cells()} ô)  |  "
+                f"Quãng đường R1: {scanner.scan_distance_m:.1f}m  |  "
+                f"Sai số Odom: {r1.robot.odom_error_m:.2f}m ({r1.robot.odom_heading_err_deg:.1f}°)"
+            )
+            t2 = self.font_small.render(stats, True, C["white"])
+            target_surf.blit(t2, t2.get_rect(midtop=(card.centerx, card.y + 34)))
+
+            b_run = pygame.Rect(card.x + 24, card.y + 62, 282, 38)
+            b_pure = pygame.Rect(b_run.right + 10, card.y + 62, 174, 38)
+            b_re = pygame.Rect(b_pure.right + 10, card.y + 62, 106, 38)
+            self._mapping_hit_rects["start_service"] = b_run
+            self._mapping_hit_rects["toggle_pure_map"] = b_pure
+            self._mapping_hit_rects["rescan_map"] = b_re
+
+            hov_r = b_run.collidepoint(mouse_pos)
+            pygame.draw.rect(target_surf, C["chef_btn_hover"] if hov_r else C["chef_btn_ready"], b_run, border_radius=7)
+            pygame.draw.rect(target_surf, C["chef_btn_border"], b_run, 2, border_radius=7)
+            rx_i, ry_i = b_run.x + 16, b_run.centery
+            pygame.draw.polygon(target_surf, C["white"], [(rx_i, ry_i - 6), (rx_i, ry_i + 6), (rx_i + 10, ry_i)])
+            run_txt = self.font_body.render("CHẠY MÔ PHỎNG PHỤC VỤ [Enter]", True, C["white"])
+            target_surf.blit(run_txt, run_txt.get_rect(midleft=(rx_i + 18, ry_i)))
+
+            hov_p = b_pure.collidepoint(mouse_pos)
+            p_bg = C["btn_omni_bg"] if scanner.pure_map_view else (52, 62, 72)
+            pygame.draw.rect(target_surf, C["btn_hover"] if hov_p else p_bg, b_pure, border_radius=7)
+            pygame.draw.rect(target_surf, (112, 244, 255) if scanner.pure_map_view else C["panel_border"], b_pure, 1, border_radius=7)
+            p_lbl = "[B] Xem Nhà Hàng" if scanner.pure_map_view else "[B] Xem Bản Đồ Thuần"
+            pt2 = self.font_small.render(p_lbl, True, C["white"])
+            target_surf.blit(pt2, pt2.get_rect(center=b_pure.center))
+
+            hov_re = b_re.collidepoint(mouse_pos)
+            pygame.draw.rect(target_surf, C["btn_hover"] if hov_re else (64, 52, 46), b_re, border_radius=7)
+            pygame.draw.rect(target_surf, C["panel_border"], b_re, 1, border_radius=7)
+            rt2 = self.font_small.render("[S] Quét Lại", True, C["white"])
+            target_surf.blit(rt2, rt2.get_rect(center=b_re.center))
+
     def render_stage3(
         self,
         fleet: FleetManager,
@@ -2688,24 +2850,31 @@ class Stage3PygameUI(Stage2PygameUI):
         sim_time: float,
         fps: float,
         auto_sim: bool = False,
+        scanner=None,
     ) -> None:
         self._map_render_frame += 1
-        if self._cached_minimap_surf is None or (self._map_render_frame % 3 == 0):
+        force_map_refresh = (scanner is not None and scanner.is_pre_service)
+        if self._cached_minimap_surf is None or force_map_refresh or (self._map_render_frame % 3 == 0):
             self._refresh_occ_grid_surfaces(fleet.occ_grid)
 
         C = cfg.COLORS
         sel = fleet.selected_agent
 
-        # 1. Pre-baked Hoi An architectural floorplan + optional LiDAR map overlay
-        self.screen.blit(self._static_surface, (0, 0))
-        if self.show_lidar_map_overlay and self._cached_overlay_surf is not None:
-            self.screen.blit(self._cached_overlay_surf, (0, 0))
+        # 1. Pre-baked Hoi An architectural floorplan OR Full-Contrast Built Occupancy Grid Map!
+        pure_map = bool(scanner is not None and scanner.pure_map_view and self._cached_pure_map_surf is not None)
+        if pure_map:
+            self.screen.blit(self._cached_pure_map_surf, (0, 0))
+        else:
+            self.screen.blit(self._static_surface, (0, 0))
+            if self.show_lidar_map_overlay and self._cached_overlay_surf is not None:
+                self.screen.blit(self._cached_overlay_surf, (0, 0))
 
         # 2. Live Table Order Status rings, Served Dishes on Tables, Animated Kitchen Chef & Pass Counter Chef Button
-        self._draw_table_order_overlays(order_manager)
-        self._draw_served_table_dishes(order_manager, sim_time)
-        self._draw_kitchen_chef_and_counter_dishes(order_manager, sim_time)
-        self._draw_chef_counter_button(order_manager)
+        if not pure_map:
+            self._draw_table_order_overlays(order_manager)
+            self._draw_served_table_dishes(order_manager, sim_time)
+            self._draw_kitchen_chef_and_counter_dishes(order_manager, sim_time)
+            self._draw_chef_counter_button(order_manager)
 
         # 3. Selected robot LiDAR rays & hit points
         if self.show_lidar and sel.last_scan is not None:
@@ -2733,8 +2902,24 @@ class Stage3PygameUI(Stage2PygameUI):
                 pygame.draw.line(self.screen, C["goal"], (gx - 6, gy), (gx + 6, gy), 2)
                 pygame.draw.line(self.screen, C["goal"], (gx, gy - 6), (gx, gy + 6), 2)
 
-        # 5. Entrance Security Guard ("BẢO VỆ") & 3-Lane Velvet Queue + People (with cohesive group indicators!)
-        self._draw_entrance_security_guard(sim_time)
+        # 4b. During Pre-Service Odometry Mapping: draw R1's Odometry dead-reckoning trail & estimated pose ghost!
+        if scanner is not None and scanner.phase in ("SCANNING", "SCAN_COMPLETE"):
+            r1_rob = fleet.agents[0].robot
+            if len(r1_rob.odom_trail) >= 2:
+                opts = [self.world_to_screen(px, py) for px, py in r1_rob.odom_trail]
+                pygame.draw.lines(self.screen, (255, 198, 52), False, opts, 2)
+            # Draw Odometry estimated pose ring (amber dashed-style halo)
+            ox_s, oy_s = self.world_to_screen(r1_rob.odom_x, r1_rob.odom_y)
+            pygame.draw.circle(self.screen, (255, 198, 52), (ox_s, oy_s), 14, 2)
+            # Draw planned scan route for current leg
+            if scanner.phase == "SCANNING" and fleet.agents[0].navigator.current_plan and fleet.agents[0].navigator.current_plan.success:
+                p_pts = [self.world_to_screen(px, py) for px, py in fleet.agents[0].navigator.current_plan.path]
+                if len(p_pts) >= 2:
+                    pygame.draw.lines(self.screen, (66, 214, 232), False, p_pts, 2)
+
+        # 5. Entrance Security Guard ("BẢO VỆ") & 3-Lane Velvet Queue + People (hidden in Pure Map inspection view!)
+        if not pure_map:
+            self._draw_entrance_security_guard(sim_time)
         palette = cfg.PEDESTRIAN_PALETTE
         for p in self.env.pedestrians:
             shirt = C["staff_walker"] if p.role == "STAFF_WALKER" else palette[p.style_idx % len(palette)]
@@ -2831,6 +3016,8 @@ class Stage3PygameUI(Stage2PygameUI):
                 pygame.draw.rect(surf, C["manual_badge"], mbg, border_radius=6)
                 pygame.draw.rect(surf, C["gold_trim"], mbg, 2, border_radius=6)
                 surf.blit(mt, mt.get_rect(center=mbg.center))
+            if not self.setup_modal_open and scanner is not None and scanner.is_pre_service:
+                self._draw_odometry_mapping_overlay(surf, scanner, fleet)
             if not self.setup_modal_open and self.active_menu_table is not None:
                 self._draw_table_menu_popup(surf, sim_time)
             if self.setup_modal_open:
@@ -3071,7 +3258,7 @@ class Stage3PygameUI(Stage2PygameUI):
         queued_c = self.env.get_queued_customer_count()
         pending_door = self.env.get_pending_door_count()
         active_walk = max(0, walking - queued_c)
-        explored_pct = fleet.occ_grid.get_explored_ratio() * 100.0
+        explored_pct = fleet.occ_grid.get_scannable_coverage_pct()
         min_l = sel.last_scan.min_range if sel.last_scan is not None else cfg.LIDAR_MAX_RANGE
         total_near_miss = sum(a.logger.near_miss_count for a in fleet.agents)
 

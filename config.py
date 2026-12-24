@@ -107,6 +107,36 @@ OCC_LOG_ODDS_FREE: float = -0.35
 OCC_LOG_ODDS_MIN: float = -4.0
 OCC_LOG_ODDS_MAX: float = 6.0
 
+# Wheel-Encoder Odometry & Initial Full-Map Exploration (Robot 1 Pre-Service Mapping)
+ODOM_ENC_NOISE_REL: float = 0.0018  # 0.18% proportional optical rotary wheel-encoder noise (sub-cell drift over ~165 m)
+ODOM_TRAIL_MAX_LEN: int = 2400      # Retain full-restaurant Odometry trail during initial map build
+ODOM_DEFAULT_SEED: int = 2026
+MAPPING_SCANNABLE_CELLS_REF: int = 6050  # Exact continuous-scan coverage reference of 26x20m Hoi An floorplan (0.25 m grid)
+MAPPING_DEFAULT_SPEED_MULT: int = 3      # Default 3x physics speed during initial scan (adjustable 1x / 2x / 3x / 5x)
+MAPPING_WAYPOINT_TOL: float = 0.42       # Smooth waypoint chaining tolerance (m)
+# 19-leg complete restaurant coverage tour for R1 (~98.7% of all physically scannable cells across every room!)
+MAPPING_R1_TOUR_WAYPOINTS: Tuple[Tuple[str, Tuple[float, float]], ...] = (
+    ("Khu Trạm Sạc S1–S5", (20.90, 13.00)),
+    ("Quầy Trà & Bar (Tây Bắc)", (9.10, 13.80)),
+    ("Phòng VIP 1 (Góc Đông Bắc)", (9.10, 18.85)),
+    ("Phòng VIP 1 (Góc Tây Bắc)", (1.45, 18.85)),
+    ("Khu Ăn Tây (B1–B2)", (1.10, 11.75)),
+    ("Khu Ăn Tây Nam (B3–B6)", (4.20, 7.80)),
+    ("Phòng VIP 2 (Góc Tây Nam)", (1.45, 1.15)),
+    ("Phòng VIP 2 (Góc Đông Nam)", (9.10, 1.15)),
+    ("Cửa Vào & Hàng Đợi", (11.60, 1.50)),
+    ("Sảnh Đón Tiếp (Nam)", (17.20, 2.00)),
+    ("Sảnh Đón Tiếp (Đông)", (19.30, 3.50)),
+    ("Khu Ăn Chính (B7–B10)", (13.75, 7.85)),
+    ("Hành Lang Đông (B11–B12)", (17.75, 7.50)),
+    ("Sân Vườn (Tây Bắc P1)", (22.45, 9.55)),
+    ("Sân Vườn (Đông Bắc P1)", (24.45, 9.75)),
+    ("Sân Vườn (Đông P2)", (24.90, 5.20)),
+    ("Sân Vườn (Đông Nam P3)", (24.45, 1.10)),
+    ("Sân Vườn (Tây Nam P3)", (22.45, 1.55)),
+    ("Quay Về Quầy Bếp PICKUP", (17.75, 14.15)),
+)
+
 # ---------------------------------------------------------------------------
 # 5. Costmap & Global Planners (A* / Dijkstra — C-Space 8-Connected Grid)
 # ---------------------------------------------------------------------------

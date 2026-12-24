@@ -5,11 +5,11 @@
 ---
 
 ## 1. Current Project Status
-- **Status**: **STAGE 4 COMPLETE & FINALIZED (v4.0 — Full Production Release)**
-- **Verification**: **39 / 39 Automated QA Tests PASS** (`13/13` Stage 1 + `10/10` Stage 2 + `11/11` Stage 3 + `5/5` Stage 4), **0 Truth Collisions**, **0 Robot-Robot Collisions**, **100% LiDAR-Only Sensor Isolation (AST Verified)**, **~209–328 FPS** headless / locked **60 FPS** live, audited by **3 QA Agents (Math/Academic, Simulation/Edge-Case, Code/UX)** with visual screenshot verification.
+- **Status**: **STAGE 4 COMPLETE + INITIAL ODOMETRY FULL-MAP SCANNER (v4.1 — Production Release)**
+- **Verification**: **40 / 40 Automated QA Tests PASS** (`13/13` Stage 1 + `10/10` Stage 2 + `11/11` Stage 3 + `6/6` Stage 4), **0 Truth Collisions**, **0 Robot-Robot Collisions**, **100% LiDAR-Only Sensor Isolation (AST Verified across 7 core modules)**, **~209–328 FPS** headless / locked **60 FPS** live, audited by **3 QA Agents (Math/Academic, Simulation/Edge-Case, Code/UX)** with visual screenshot verification.
 - **Python Environment**: `c:\Users\HackerBin\OneDrive\Documents\Mobile_Robot_Code\.venv` (`Python 3.9.13`, `numpy 2.0.2`, `matplotlib 3.9.4`, `pygame 2.6.1`)
 - **Project Root**: `c:\Users\HackerBin\OneDrive\Documents\Mobile_Robot_Code\RestaurantRobotSim`
-- **Unified Entry Point**: `main.py` (with `demo_optimized_preview.py` delegating directly to `main.run_simulation()`).
+- **Unified Entry Point**: `main.py` (`demo_odometry_mapping.py` and `demo_optimized_preview.py` both delegate cleanly to `main.run_simulation()`).
 
 ---
 
@@ -30,10 +30,11 @@ Strictly derived from HCMUTE `MobileRobotSim` course materials:
 3. **Battery & Energy Model (`kinematics.py`, `robot_agent.py`, `fleet.py`)**:
    - Drain: $p_{\text{idle}}(0.04) + k_v(0.35)\|\mathbf{v}\| + k_\omega(0.10)|\omega| + p_{\text{carry}}(0.12)\mathbb{I}_{\text{carry}}$ [%/s], plus cumulative gross energy tracker `total_battery_consumed_pct`.
    - 4-Layer Smart Battery Safety (`package_a_antijam=True`): proactive top-up `48%` (paused during high-load $\ge 4$ queued orders), post-serve charge `36%`, early return `32%`, distance-aware emergency critical floor ($\ge 22\%$, Priority `P5` + nearest unoccupied dock `S1–S5`), resume ready at `90%` (or `58%–68%` peak-hour urgent assist).
-4. **LiDAR 2D Sensor & Real-Time Occupancy Grid Mapping (`lidar.py`, `costmap.py` — Ch. 3.1 / BTH4)**:
+4. **Wheel-Encoder Odometry, LiDAR 2D Sensor & Initial Full-Map Occupancy Grid (`kinematics.py`, `lidar.py`, `costmap.py`, `odometry_mapper.py` — Ch. 1 & 3.1 / BTH4)**:
+   - Wheel-Encoder midpoint dead-reckoning Odometry (`ODOM_ENC_NOISE_REL = 0.0018`, zero stationary drift) for BOTH `DifferentialRobot` ($\Delta s = \frac{\Delta s_L + \Delta s_R}{2}, \Delta\theta = \frac{\Delta s_R - \Delta s_L}{L}$) and `OmniRobot` (3-wheel encoder forward kinematics Eq. 3–5 + midpoint heading).
    - 2D 360° analytical raycasting (`120` beams, `[0.08, 6.5] m`, Gaussian noise $\sigma = 0.02\text{ m}$).
-   - Collaborative 5-robot Bayesian Log-Odds Occupancy Grid (`0.25 m`, `104 × 80`, $l_{\text{free}} = -0.35$, $l_{\text{occ}} = +0.85$, clamped `[-4.0, +6.0]`, integer Bresenham tracing).
-   - **Strict Sensor Isolation (AST Audited)**: `planners.py`, `costmap.py`, `robot_agent.py`, `orders.py` have ZERO `environment` imports and ZERO `Pedestrian` references; `fleet.py` & `dispatcher.py` never read `env.pedestrians`.
+   - **Pre-Service R1 Initial Full-Map Scan (`InitialMapScanner`)**: Starts with blank (`0.0%`) Occupancy Grid (`WAIT_FOR_SCAN`), runs R1 through 19 coverage waypoints covering every navigable room (`DIFF`: `100.0% / 6,083 cells`, `odom_err = 0.08 m`, `0` cols; `OMNI`: `100.0% / 6,064 cells`, `odom_err = 0.12 m`, `0` cols) strictly via `update_from_odometry(...)` + Bresenham Bayesian Log-Odds (`0.25 m`, `104 × 80`, $l_{\text{free}} = -0.35$, $l_{\text{occ}} = +0.85$, clamped `[-4.0, +6.0]`), then opens `SERVICE` keeping the built map permanently.
+   - **Strict Sensor Isolation (AST Audited)**: `planners.py`, `costmap.py`, `robot_agent.py`, `orders.py`, `odometry_mapper.py` have ZERO `environment` imports and ZERO `Pedestrian` references; `fleet.py` & `dispatcher.py` never read `env.pedestrians`.
 5. **Global–Local Navigation (`planners.py`, `costmap.py`)**:
    - **Global**: 8-connected C-space (`0.20 m`, `0.50 m` inflation, admissible soft corridor-centering costs `1.0 / 1.02 / 1.08`), LOS path smoothing densified every `0.25 m`, switchable **A\*** ($f=g+h$, Euclidean $h$) and **Dijkstra** ($h=0$).
    - **Lookahead**: Arc-length sliding target $L_d = 1.35\text{ m}$ along global path.
@@ -48,7 +49,8 @@ Strictly derived from HCMUTE `MobileRobotSim` course materials:
 | `config.py` | Single source of truth for all SI parameters, kinematics, layout, menu, VIP 15–20 rules, colors & UI constants. |
 | `kinematics.py` | `DifferentialRobot` (2-wheel) & `OmniRobot` (3-wheel $120^\circ$) models, exact Jacobians, 1-step $V_d$ & battery energy tracker. |
 | `lidar.py` | Analytical 360° `Lidar2D` raycasting with AABB pre-culling, circle intersection & Gaussian noise. |
-| `costmap.py` | `GlobalCostmap`, LiDAR-only `LocalCostmap` (EMA cluster velocity tracker + soft traffic congestion), `LidarOccupancyGrid`. |
+| `costmap.py` | `GlobalCostmap`, LiDAR-only `LocalCostmap` (EMA cluster velocity tracker + soft traffic congestion), `LidarOccupancyGrid` (`update_from_odometry` + scannable coverage). |
+| `odometry_mapper.py` | Sensor-isolated `InitialMapScanner` state machine (`WAIT_FOR_SCAN -> SCANNING -> SCAN_COMPLETE -> SERVICE`) driving R1 over 19 coverage zones. |
 | `planners.py` | `AStarPlanner`, `DijkstraPlanner`, `LookaheadTracker`, `DWAPlanner` (Diff + Holonomic Omni), `GlobalLocalNavigator`. |
 | `environment.py` | `26×20 m` Hội An floorplan (17 tables / 102 seats, 5 docks, 5 exit doors), `_HumanAisleRouter`, Security Guard wave-metering, VIP 15–20 banquet delegations & priority-yield physics. |
 | `robot_agent.py` | `RobotAgent` (`R1–R5`) state machine (`IDLE/TO_PICKUP/LOADING/DELIVERING/SERVING/RETURNING/CHARGING/MANUAL`), 2-tray multi-stop & smooth `AUTO <-> MANUAL` transition. |
@@ -58,8 +60,8 @@ Strictly derived from HCMUTE `MobileRobotSim` course materials:
 | `logger.py` | Real-time `SimulationLogger` tracking completion time, distance, exact 2D vector `RMS Δv` / `RMS Δω`, hysteresis LiDAR near-misses, truth collisions & CSV export. |
 | `benchmark_report.py` | Stage 4 BTL controlled benchmark runner (`A*` vs `Dijkstra` × `Diff` vs `Omni`), live session `[E] Xuất BTL` exporter & high-DPI `matplotlib` chart generator. |
 | `ui_pygame.py` | High-FPS 2.5D Hội An Pygame renderer, Startup `R1–R5` Configurator Modal, Floating On-Table Menu Popup, 8 hierarchical chefs, zoom/pan, fullscreen & 10-row Order Dashboard. |
-| `main.py` | Final unified production entry point (`run_simulation()`). |
-| `tests/test_stage1..4_qa.py` | 39 automated QA verification tests covering kinematics, AST isolation, multi-robot conflicts, orders, VIP 15–20, Auto/Manual, popup UI & BTL benchmark. |
+| `main.py` | Final unified production entry point (`run_simulation()` with Setup Modal -> R1 Odometry Map Scan -> Full 5-Robot Service). |
+| `tests/test_stage1..4_qa.py` | 40 automated QA verification tests covering kinematics, Odometry full-map scan (DIFF & OMNI), AST isolation, multi-robot conflicts, orders, VIP 15–20, Auto/Manual, popup UI & BTL benchmark. |
 
 ---
 

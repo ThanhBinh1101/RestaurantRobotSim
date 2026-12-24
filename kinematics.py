@@ -108,10 +108,51 @@ class DifferentialRobot:
 
     trail: List[Tuple[float, float]] = field(default_factory=list)
     max_trail_len: int = cfg.ROBOT_TRAIL_MAX_LEN
+    # Wheel-Encoder Odometry Dead-Reckoning State (Course Ch. 1 & 3)
+    odom_x: float = 0.0
+    odom_y: float = 0.0
+    odom_theta: float = 0.0
+    odom_noise_rel: float = cfg.ODOM_ENC_NOISE_REL
+    odom_seed: int = cfg.ODOM_DEFAULT_SEED
+    odom_trail: List[Tuple[float, float]] = field(default_factory=list)
+    _odom_rng: object = field(default=None, init=False, repr=False)
 
     def __post_init__(self) -> None:
         self.theta = normalize_angle(self.theta)
         self.trail.append((self.x, self.y))
+        self.reset_odometry(self.x, self.y, self.theta, seed=self.odom_seed)
+
+    def reset_odometry(
+        self,
+        x: Optional[float] = None,
+        y: Optional[float] = None,
+        theta: Optional[float] = None,
+        seed: Optional[int] = None,
+    ) -> None:
+        """Reset wheel-encoder Odometry estimate to initial/calibrated pose."""
+        self.odom_x = float(self.x if x is None else x)
+        self.odom_y = float(self.y if y is None else y)
+        self.odom_theta = normalize_angle(self.theta if theta is None else theta)
+        if seed is not None:
+            self.odom_seed = int(seed)
+        self._odom_rng = np.random.default_rng(self.odom_seed)
+        self.odom_trail = [(self.odom_x, self.odom_y)]
+
+    @property
+    def odom_pose(self) -> Tuple[float, float, float]:
+        return (self.odom_x, self.odom_y, self.odom_theta)
+
+    @property
+    def odom_position(self) -> Tuple[float, float]:
+        return (self.odom_x, self.odom_y)
+
+    @property
+    def odom_error_m(self) -> float:
+        return float(math.hypot(self.odom_x - self.x, self.odom_y - self.y))
+
+    @property
+    def odom_heading_err_deg(self) -> float:
+        return float(abs(math.degrees(normalize_angle(self.odom_theta - self.theta))))
 
     @property
     def vx_r(self) -> float:
@@ -200,6 +241,30 @@ class DifferentialRobot:
         self.y += dy
         self.theta = normalize_angle(self.theta + dtheta)
 
+        # Update Differential-Drive Wheel-Encoder Odometry (Midpoint dead-reckoning):
+        #   ds_L = v_L_enc * dt, ds_R = v_R_enc * dt
+        #   ds = (ds_L + ds_R)/2, dth = (ds_R - ds_L)/L
+        #   x_hat += ds * cos(th_hat + 0.5*dth), y_hat += ds * sin(th_hat + 0.5*dth)
+        v_l_enc = self.v_l
+        v_r_enc = self.v_r
+        if self.odom_noise_rel > 0.0 and self._odom_rng is not None:
+            if abs(self.v_l) > 1e-4:
+                v_l_enc += float(self._odom_rng.normal(0.0, self.odom_noise_rel * abs(self.v_l)))
+            if abs(self.v_r) > 1e-4:
+                v_r_enc += float(self._odom_rng.normal(0.0, self.odom_noise_rel * abs(self.v_r)))
+        ds_l = v_l_enc * dt
+        ds_r = v_r_enc * dt
+        ds = 0.5 * (ds_l + ds_r)
+        dth_o = (ds_r - ds_l) / self.wheelbase
+        th_mid = self.odom_theta + 0.5 * dth_o
+        self.odom_x += ds * math.cos(th_mid)
+        self.odom_y += ds * math.sin(th_mid)
+        self.odom_theta = normalize_angle(self.odom_theta + dth_o)
+        if not self.odom_trail or math.hypot(self.odom_x - self.odom_trail[-1][0], self.odom_y - self.odom_trail[-1][1]) >= cfg.ROBOT_TRAIL_MIN_STEP:
+            self.odom_trail.append((self.odom_x, self.odom_y))
+            if len(self.odom_trail) > cfg.ODOM_TRAIL_MAX_LEN:
+                self.odom_trail.pop(0)
+
         self._update_battery(dt)
 
         if not self.trail or math.hypot(self.x - self.trail[-1][0], self.y - self.trail[-1][1]) >= cfg.ROBOT_TRAIL_MIN_STEP:
@@ -240,6 +305,7 @@ class DifferentialRobot:
         self.carrying_food = False
         self.is_charging = False
         self.trail = [(self.x, self.y)]
+        self.reset_odometry(self.x, self.y, self.theta)
 
     def get_corners(self) -> np.ndarray:
         """Return 4 world-frame chassis corners as shape (4, 2) array."""
@@ -350,10 +416,51 @@ class OmniRobot:
 
     trail: List[Tuple[float, float]] = field(default_factory=list)
     max_trail_len: int = cfg.ROBOT_TRAIL_MAX_LEN
+    # 3-Wheel Omni Encoder Odometry Dead-Reckoning State (`Kinematics of Omni Robot.pdf` Eq. 3-5)
+    odom_x: float = 0.0
+    odom_y: float = 0.0
+    odom_theta: float = 0.0
+    odom_noise_rel: float = cfg.ODOM_ENC_NOISE_REL
+    odom_seed: int = cfg.ODOM_DEFAULT_SEED
+    odom_trail: List[Tuple[float, float]] = field(default_factory=list)
+    _odom_rng: object = field(default=None, init=False, repr=False)
 
     def __post_init__(self) -> None:
         self.theta = normalize_angle(self.theta)
         self.trail.append((self.x, self.y))
+        self.reset_odometry(self.x, self.y, self.theta, seed=self.odom_seed)
+
+    def reset_odometry(
+        self,
+        x: Optional[float] = None,
+        y: Optional[float] = None,
+        theta: Optional[float] = None,
+        seed: Optional[int] = None,
+    ) -> None:
+        """Reset 3-wheel Omni Odometry estimate to initial/calibrated pose."""
+        self.odom_x = float(self.x if x is None else x)
+        self.odom_y = float(self.y if y is None else y)
+        self.odom_theta = normalize_angle(self.theta if theta is None else theta)
+        if seed is not None:
+            self.odom_seed = int(seed)
+        self._odom_rng = np.random.default_rng(self.odom_seed)
+        self.odom_trail = [(self.odom_x, self.odom_y)]
+
+    @property
+    def odom_pose(self) -> Tuple[float, float, float]:
+        return (self.odom_x, self.odom_y, self.odom_theta)
+
+    @property
+    def odom_position(self) -> Tuple[float, float]:
+        return (self.odom_x, self.odom_y)
+
+    @property
+    def odom_error_m(self) -> float:
+        return float(math.hypot(self.odom_x - self.x, self.odom_y - self.y))
+
+    @property
+    def odom_heading_err_deg(self) -> float:
+        return float(abs(math.degrees(normalize_angle(self.odom_theta - self.theta))))
 
     @property
     def pose(self) -> Tuple[float, float, float]:
@@ -454,6 +561,26 @@ class OmniRobot:
         self.y += dy
         self.theta = normalize_angle(self.theta + dtheta)
 
+        # Update 3-Wheel Symmetric Omni Encoder Odometry (Eq. 3-5 with midpoint heading):
+        v1_e, v2_e, v3_e = self.v1, self.v2, self.v3
+        if self.odom_noise_rel > 0.0 and self._odom_rng is not None:
+            if abs(v1_e) > 1e-4:
+                v1_e += float(self._odom_rng.normal(0.0, self.odom_noise_rel * abs(v1_e)))
+            if abs(v2_e) > 1e-4:
+                v2_e += float(self._odom_rng.normal(0.0, self.odom_noise_rel * abs(v2_e)))
+            if abs(v3_e) > 1e-4:
+                v3_e += float(self._odom_rng.normal(0.0, self.odom_noise_rel * abs(v3_e)))
+        ovx_r, ovy_r, ow = omni_forward_kinematics_robot(v1_e, v2_e, v3_e, self.wheel_dist)
+        th_mid = self.odom_theta + 0.5 * ow * dt
+        c_m, s_m = math.cos(th_mid), math.sin(th_mid)
+        self.odom_x += (ovx_r * c_m - ovy_r * s_m) * dt
+        self.odom_y += (ovx_r * s_m + ovy_r * c_m) * dt
+        self.odom_theta = normalize_angle(self.odom_theta + ow * dt)
+        if not self.odom_trail or math.hypot(self.odom_x - self.odom_trail[-1][0], self.odom_y - self.odom_trail[-1][1]) >= cfg.ROBOT_TRAIL_MIN_STEP:
+            self.odom_trail.append((self.odom_x, self.odom_y))
+            if len(self.odom_trail) > cfg.ODOM_TRAIL_MAX_LEN:
+                self.odom_trail.pop(0)
+
         self._update_battery(dt)
 
         if not self.trail or math.hypot(self.x - self.trail[-1][0], self.y - self.trail[-1][1]) >= cfg.ROBOT_TRAIL_MIN_STEP:
@@ -492,3 +619,4 @@ class OmniRobot:
         self.carrying_food = False
         self.is_charging = False
         self.trail = [(self.x, self.y)]
+        self.reset_odometry(self.x, self.y, self.theta)

@@ -15,6 +15,9 @@ Verifies:
      A* expands strictly fewer nodes than Dijkstra, 0 truth collisions across all 4 scenarios,
      CSV datasets & high-DPI matplotlib PNG charts created cleanly!
   7. Live Session Export (`[E] Xuất BTL`) + AST Sensor Isolation Check across all modules
+  8. Pre-Service Initial Full-Map Odometry + LiDAR Scan (both DIFF & OMNI): blank 0% start,
+     encoder Odometry dead-reckoning, 19/19 tour completion, >=98% scannable map built, 0 collisions,
+     UI mapping button hit-test & map preserved cleanly upon opening SERVICE!
 """
 
 import ast
@@ -23,6 +26,8 @@ import os
 import sys
 import tempfile
 from pathlib import Path
+
+import numpy as np
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -33,6 +38,8 @@ from costmap import GlobalCostmap
 from dispatcher import OrderDispatcher
 from environment import RestaurantEnvironment
 from fleet import FleetManager
+from kinematics import DifferentialRobot, OmniRobot
+from odometry_mapper import InitialMapScanner
 from orders import OrderManager
 
 
@@ -245,9 +252,9 @@ def test_4_btl_benchmark_and_live_export_charts():
 
 
 def test_5_full_ast_sensor_isolation_audit():
-    for fname in ("planners.py", "costmap.py", "robot_agent.py", "orders.py"):
+    for fname in ("planners.py", "costmap.py", "robot_agent.py", "orders.py", "odometry_mapper.py"):
         src = (ROOT / fname).read_text(encoding="utf-8")
-        assert "Pedestrian" not in src
+        assert "Pedestrian" not in src, f"{fname} mentions Pedestrian!"
         for node in ast.walk(ast.parse(src)):
             if isinstance(node, ast.Import):
                 for alias in node.names:
@@ -257,7 +264,91 @@ def test_5_full_ast_sensor_isolation_audit():
     for fname in ("fleet.py", "dispatcher.py"):
         src = (ROOT / fname).read_text(encoding="utf-8")
         assert "env.pedestrians" not in src, f"{fname} accessed env.pedestrians!"
-    return "PASS (All 6 core modules strictly honor LiDAR-only sensor isolation)"
+    return "PASS (All 7 core modules strictly honor LiDAR-only sensor isolation)"
+
+
+def test_6_initial_odometry_full_map_scan_diff_and_omni():
+    # 1. Zero-noise encoder Odometry math identity check (DIFF & OMNI) + zero stationary drift
+    d_bot = DifferentialRobot(x=2.0, y=3.0, theta=0.25, odom_noise_rel=0.0)
+    d_bot.reset_odometry(2.0, 3.0, 0.25)
+    d_bot.set_velocity_vw(0.0, 0.0)
+    d_bot.step(cfg.DT)
+    assert d_bot.odom_error_m == 0.0, "Stationary DIFF robot drifted in Odometry!"
+    for _ in range(40):
+        d_bot.set_velocity_vw(0.8, 0.45, dt=cfg.DT)
+        d_bot.step(cfg.DT)
+    assert d_bot.odom_error_m < 0.02, f"Zero-noise DIFF odometry mismatch: {d_bot.odom_error_m:.4f} m"
+
+    o_bot = OmniRobot(x=2.0, y=3.0, theta=0.25, odom_noise_rel=0.0)
+    o_bot.reset_odometry(2.0, 3.0, 0.25)
+    o_bot.set_velocity_omni(0.0, 0.0, 0.0)
+    o_bot.step(cfg.DT)
+    assert o_bot.odom_error_m == 0.0, "Stationary OMNI robot drifted in Odometry!"
+    for _ in range(40):
+        o_bot.set_velocity_omni(0.6, -0.4, 0.5, dt=cfg.DT)
+        o_bot.step(cfg.DT)
+    assert o_bot.odom_error_m < 0.02, f"Zero-noise OMNI odometry mismatch: {o_bot.odom_error_m:.4f} m"
+
+    # 2. Full 19-waypoint restaurant mapping tour for BOTH R1 DIFF and R1 OMNI
+    os.environ["SDL_VIDEODRIVER"] = "dummy"
+    from ui_pygame import Stage3PygameUI
+
+    summary_parts = []
+    for rtype in (cfg.ROBOT_TYPE_DIFF, cfg.ROBOT_TYPE_OMNI):
+        env = RestaurantEnvironment(0, 0, seed=cfg.DEFAULT_ENV_SEED, package_a_antijam=True)
+        gcm = GlobalCostmap(env.width, env.height, env.static_aabbs)
+        fleet = FleetManager(env, gcm, num_robots=5, algorithm="A*")
+        fleet.agents[0].set_robot_type(rtype)
+        scanner = InitialMapScanner(fleet.agents[0], fleet.occ_grid)
+        scanner.reset_to_wait()
+        assert scanner.phase == InitialMapScanner.WAIT_FOR_SCAN
+        assert fleet.occ_grid.get_explored_cells() == 0
+
+        if rtype == cfg.ROBOT_TYPE_DIFF:
+            # Verify UI Wait button render & hit-test before scan starts
+            ui = Stage3PygameUI(env)
+            om = OrderManager()
+            ui.render_stage3(fleet, om, True, sim_time=0.0, fps=60.0, auto_sim=False, scanner=scanner)
+            assert "start_scan" in ui._mapping_hit_rects and "skip_scan" in ui._mapping_hit_rects
+            assert ui.hit_test_mapping_button(ui._mapping_hit_rects["start_scan"].center) == "start_scan"
+        else:
+            ui = None
+
+        scanner.start_scan(sim_time=0.0)
+        peers = np.array(fleet.get_robot_circles(exclude_idx=0), dtype=np.float64)
+        t = 0.0
+        cols = 0
+        for _ in range(7000):  # up to 350 s sim-time ceiling
+            t += cfg.DT
+            scanner.step_scan_tick(cfg.DT, t, env.static_aabbs, peer_circles=peers)
+            r = fleet.agents[0].robot
+            if env.check_robot_collision(r.x, r.y, r.radius, include_pedestrians=False)[0]:
+                cols += 1
+            if scanner.phase == InitialMapScanner.SCAN_COMPLETE:
+                break
+
+        cells = fleet.occ_grid.get_explored_cells()
+        cov = scanner.coverage_pct
+        err_m = fleet.agents[0].robot.odom_error_m
+        assert scanner.phase == InitialMapScanner.SCAN_COMPLETE, f"{rtype} failed to finish 19-leg tour (wp={scanner.wp_idx})"
+        assert cols == 0, f"{rtype} collided {cols} times during initial map scan!"
+        assert cov >= 98.0 and cells >= 5950, f"{rtype} map coverage too low: {cov:.1f}% ({cells} cells)"
+        assert err_m < 0.35, f"{rtype} Odometry drift too high: {err_m:.3f} m"
+
+        if ui is not None:
+            scanner.pure_map_view = True
+            ui.render_stage3(fleet, om, True, sim_time=t, fps=60.0, auto_sim=False, scanner=scanner)
+            assert ui.hit_test_mapping_button(ui._mapping_hit_rects["start_service"].center) == "start_service"
+            ui.quit()
+
+        # Transition to SERVICE must keep 100% of built map cells & refill R1 battery
+        scanner.complete_and_open_service()
+        assert scanner.phase == InitialMapScanner.SERVICE
+        assert fleet.occ_grid.get_explored_cells() == cells
+        assert fleet.agents[0].robot.battery_pct == cfg.BATTERY_MAX
+        summary_parts.append(f"{rtype}:{cov:.1f}%({cells}c,err={err_m:.2f}m,0col)")
+
+    return "PASS (" + " | ".join(summary_parts) + ")"
 
 
 if __name__ == "__main__":
@@ -267,6 +358,7 @@ if __name__ == "__main__":
         ("3. Unified [+ Thêm Khách] & Floating On-Table Menu Popup", test_3_unified_arrival_and_floating_table_menu_popup),
         ("4. Stage 4 BTL Benchmark (A* vs Dijkstra, Diff vs Omni) & Charts", test_4_btl_benchmark_and_live_export_charts),
         ("5. Full Codebase AST Sensor Isolation Audit", test_5_full_ast_sensor_isolation_audit),
+        ("6. Pre-Service Initial Full-Map Odometry + LiDAR Scan (DIFF & OMNI)", test_6_initial_odometry_full_map_scan_diff_and_omni),
     ]
     failed = 0
     for name, fn in tests:

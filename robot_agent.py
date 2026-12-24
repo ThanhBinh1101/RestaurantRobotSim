@@ -130,6 +130,10 @@ class RobotAgent:
         new_r.carrying_food = bool(old.carrying_food)
         new_r.is_charging = bool(old.is_charging)
         new_r.trail = list(old.trail)
+        new_r.odom_x = float(old.odom_x)
+        new_r.odom_y = float(old.odom_y)
+        new_r.odom_theta = float(old.odom_theta)
+        new_r.odom_trail = list(old.odom_trail)
         # Preserve smooth current motion across live DIFF <-> OMNI hot-swap (zero mid-flight jerk!)
         if target_t == cfg.ROBOT_TYPE_OMNI:
             new_r.set_velocity_omni(old.vx_r, old.vy_r, old.omega)

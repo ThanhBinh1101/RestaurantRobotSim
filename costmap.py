@@ -167,14 +167,41 @@ class LidarOccupancyGrid:
 
         np.clip(lo, self.l_min, self.l_max, out=lo)
 
+    def update_from_odometry(
+        self,
+        odom_x: float,
+        odom_y: float,
+        odom_theta: float,
+        angles_rel: np.ndarray,
+        ranges: np.ndarray,
+        hit_mask: np.ndarray,
+    ) -> None:
+        """
+        Build Occupancy Grid strictly from Wheel-Encoder Odometry pose (x_hat, y_hat, theta_hat)
+        and robot-frame polar LiDAR measurements (angles_rel, ranges) — Course Ch. 3.1 / BTH4!
+        """
+        if ranges is None or len(ranges) == 0:
+            return
+        ang_w = odom_theta + angles_rel
+        end_x = odom_x + ranges * np.cos(ang_w)
+        end_y = odom_y + ranges * np.sin(ang_w)
+        endpoints = np.column_stack((end_x, end_y))
+        self.update(odom_x, odom_y, endpoints, hit_mask)
+
     def get_probability_map(self) -> np.ndarray:
         """Convert log-odds matrix to occupancy probability P(m_i) = 1 - 1/(1 + exp(l))."""
         return 1.0 - 1.0 / (1.0 + np.exp(self.log_odds))
 
+    def get_explored_cells(self) -> int:
+        return int(np.count_nonzero(np.abs(self.log_odds) > 0.25))
+
     def get_explored_ratio(self) -> float:
-        """Fraction of cells whose occupancy probability has been updated away from 0.5."""
-        explored = np.count_nonzero(np.abs(self.log_odds) > 0.25)
-        return float(explored) / float(self.rows * self.cols)
+        """Fraction of total grid cells whose occupancy probability has been updated away from 0.5."""
+        return float(self.get_explored_cells()) / float(self.rows * self.cols)
+
+    def get_scannable_coverage_pct(self, ref_cells: int = cfg.MAPPING_SCANNABLE_CELLS_REF) -> float:
+        """Percentage of all physically reachable/visible restaurant cells successfully mapped (0..100%)."""
+        return float(min(100.0, 100.0 * self.get_explored_cells() / max(1, int(ref_cells))))
 
     def reset(self) -> None:
         self.log_odds.fill(0.0)
